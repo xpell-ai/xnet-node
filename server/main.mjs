@@ -8,6 +8,7 @@ import app from "../plugins/bootstrap/xvm/xnet-node/app.json" with { type: "json
 import adminApp from "../plugins/router/xvm/xnet-admin/app.json" with { type: "json" };
 import { XNetAdminModule } from "../plugins/router/server/admin.mjs";
 import { createRouter } from "../plugins/router/server/router.mjs";
+import { createEcho } from "../plugins/echo/server/echo.mjs";
 
 const host = "127.0.0.1";
 const port = Number(process.env.PORT ?? 3030);
@@ -50,6 +51,7 @@ function authorizeRequest(command) {
 const node = new XNode();
 let systemApps;
 let router;
+let echo;
 let gateway;
 
 async function closeViewerGateway() {
@@ -59,7 +61,8 @@ async function closeViewerGateway() {
 }
 
 async function stop() {
-  const results = await Promise.allSettled([closeViewerGateway(), router?.stop()]);
+  const results = await Promise.allSettled([closeViewerGateway(), echo?.stop()]);
+  results.push(...await Promise.allSettled([router?.stop()]));
   try {
     await node.stop();
     if (systemApps) await rm(systemApps, { recursive: true, force: true });
@@ -84,6 +87,9 @@ try {
       workFolder,
     });
   }
+  if (process.env.XNET_ECHO_CONFIG) {
+    echo = await createEcho({ configPath: resolve(process.env.XNET_ECHO_CONFIG), router, workFolder });
+  }
   await node.start({
     _work_folder: workFolder,
     _system_xapps_path: systemApps,
@@ -91,7 +97,8 @@ try {
     _port: port,
     _web_settings: { "enable-ssl": false, "enable-wormhole": false },
     _xdb: { _type: "fs" },
-    _modules: [...(router?.modules ?? []), new XNetAdminModule(() => router?.snapshot())],
+    _modules: [...(router?.modules ?? []), new XNetAdminModule(() => router?.snapshot()), ...(echo ? [echo.module] : [])],
+    _routes: echo ? [echo.routes] : [],
   });
 
   const server = node._web_server._web_server;
@@ -113,6 +120,10 @@ try {
   if (router) {
     const url = await router.start();
     console.log(`[xnet-node] Router ready at ${url}`);
+    if (echo) {
+      echo.start(url);
+      console.log(`[xnet-node] Echo MCP ready at http://${host}:${address.port}/xnet-mcp`);
+    }
   }
   console.log(`[xnet-node] Local Wormholes allowlist active without login. Viewer ready at http://${host}:${address.port}/index.html`);
 } catch (error) {
