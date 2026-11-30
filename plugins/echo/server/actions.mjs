@@ -12,9 +12,12 @@ export function openEchoActions(path, binding) {
     CREATE TABLE IF NOT EXISTS echo_action (
       id TEXT PRIMARY KEY, binding TEXT NOT NULL, op TEXT NOT NULL,
       terms TEXT NOT NULL, hash TEXT NOT NULL, expires_at INTEGER NOT NULL,
-      state TEXT NOT NULL DEFAULT 'pending', result TEXT
+      state TEXT NOT NULL DEFAULT 'pending', result TEXT, oauth_grant TEXT
     );
   `);
+  if (!db.pragma("table_info(echo_action)").some(({ name }) => name === "oauth_grant")) {
+    db.exec("ALTER TABLE echo_action ADD COLUMN oauth_grant TEXT");
+  }
   const find = db.prepare("SELECT * FROM echo_action WHERE id = ? AND binding = ?");
   const update = db.prepare(`UPDATE echo_action SET state = ?, result = ?
     WHERE id = ? AND binding = ? AND state = ?`);
@@ -34,13 +37,22 @@ export function openEchoActions(path, binding) {
 
   return {
     inspect,
-    prepare(op, terms, expiresAt = Date.now() + actionLifetime) {
+    grant(id) {
+      const row = find.get(id, binding);
+      return row?.oauth_grant ? JSON.parse(row.oauth_grant) : null;
+    },
+    prepare(op, terms, grant, expiresAt = Date.now() + actionLifetime) {
       const id = randomUUID();
       const encoded = JSON.stringify(terms);
-      const hash = createHash("sha256").update(JSON.stringify([binding, id, op, terms, expiresAt])).digest("hex");
-      db.prepare("INSERT INTO echo_action (id, binding, op, terms, hash, expires_at) VALUES (?, ?, ?, ?, ?, ?)")
-        .run(id, binding, op, encoded, hash, expiresAt);
-      return { _state: "pending", _status: "pending", action_id: id, expires_at: expiresAt };
+      const hash = createHash("sha256").update(JSON.stringify([binding, id, op, terms, grant, expiresAt])).digest("hex");
+      db.prepare("INSERT INTO echo_action (id, binding, op, terms, hash, expires_at, oauth_grant) VALUES (?, ?, ?, ?, ?, ?, ?)")
+        .run(id, binding, op, encoded, hash, expiresAt, JSON.stringify(grant));
+      return { _state: "pending", _status: "pending", action_id: id, operation: op, terms, expires_at: expiresAt };
+    },
+    cancel(id, approval) {
+      const action = inspect(id);
+      if (!action || action.approval !== approval || action.status !== "pending") return null;
+      return update.run("cancelled", null, id, binding, "pending").changes ? inspect(id) : null;
     },
     async confirm(id, approval, execute) {
       const action = inspect(id);

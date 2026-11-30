@@ -1,19 +1,20 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { chmod, open, readFile } from "node:fs/promises";
 import { join } from "node:path";
 
+import { _x, Settings, WHWSClient, XModule } from "@xpell/node";
 import {
-  _x, Settings, WHWSClient, XModule, get_oauth_mcp_access_token_jwt_config, verify_jwt,
-} from "@xpell/node";
-import {
-  MCPToolRegistry, createXpellMCPProtectedResourceMetadata, createXpellMCPRequestHandler,
+  createXpellMCPProtectedResourceMetadata, createXpellMCPRequestHandler,
   createXpellMCPWWWAuthenticateChallenge, getXpellMCPProtectedResourceMetadataPath, readBearerToken,
+  resolveXpellMCPRequestOrigin,
 } from "@xpell/mcp";
 import { assertXNetAcceptance, assertXNetContract, assertXNetDispatch } from "@xpell/xnet/shared";
 import { z } from "zod";
 
 import { openEchoActions } from "./actions.mjs";
-import { exposeEcho } from "./exposure.mjs";
+import { createEchoRegistry } from "./exposure.mjs";
+import { chatGPTClient, createEchoAuth, echoGrant, echoIdentity, readEchoAccess, withEchoWriteGrant } from "./oauth.mjs";
 
 const path = "/xnet-mcp";
 const messageType = "test.message.v1";
@@ -26,6 +27,8 @@ const profileSchema = z.strictObject({
   _issuer_url: z.url().max(512),
   _principal_id: z.uuid(),
   _router_token: z.string().min(1),
+  _login_email: z.email().max(254),
+  _login_password_hash: z.string().regex(/^scrypt\.v1\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}$/),
 });
 
 class EchoModule extends XModule {
@@ -44,9 +47,8 @@ class EchoModule extends XModule {
   }
 
   permits(actor, effect) {
-    return actor?._authenticated === true && actor._auth_type === "jwt"
-      && actor._clearance_level === 0 && actor._user_id === this.profile._user_id
-      && actor.sub === this.profile._user_id && actor._account_id === this.profile._account_id
+    return actor?._authenticated === true && echoIdentity(actor, this.profile)
+      && actor.sub === this.profile._user_id
       && actor.client_id === this.profile._client_id && actor.resource === this.profile._resource_url
       && actor.scope?.split(/\s+/).includes(`xpell:${effect}`) === true;
   }
@@ -221,10 +223,15 @@ export async function createEcho({ configPath, router, workFolder }) {
   const parsed = profileSchema.safeParse(JSON.parse(await readFile(configPath, "utf8")));
   if (!parsed.success) throw new Error("Invalid Echo profile");
   const profile = parsed.data;
+  profile._login_email = profile._login_email.toLowerCase();
   const issuer = new URL(profile._issuer_url);
-  const localIssuer = issuer.protocol === "http:" && ["localhost", "127.0.0.1"].includes(issuer.hostname);
+  const client = new URL(profile._client_id);
+  const local = (url) => url.protocol === "http:" && ["localhost", "127.0.0.1"].includes(url.hostname);
+  const localIssuer = local(issuer);
   if ((!localIssuer && issuer.protocol !== "https:") || issuer.origin !== profile._issuer_url
-    || profile._resource_url !== issuer.origin + path || new URL(profile._client_id).protocol !== "https:"
+    || profile._resource_url !== issuer.origin + path
+    || (profile._client_id !== chatGPTClient && !(localIssuer && local(client)))
+    || client.username || client.password || client.search || client.hash
     || profile._router_token === operatorToken || profile._router_token === process.env.XAUTH_JWT_SECRET) {
     throw new Error("Invalid Echo resource, metadata client or credential binding");
   }
@@ -238,12 +245,14 @@ export async function createEcho({ configPath, router, workFolder }) {
     profile._principal_id, route.address, route.recipient, route.destination, messageType,
   ]));
   const module = new EchoModule(profile, route);
-  const registry = new MCPToolRegistry();
+  const auth = createEchoAuth(profile);
+  const requestGrant = new AsyncLocalStorage();
   const settings = {
     transport: "streamable-http", path, require_auth: true, allow_unauthenticated_localhost: false,
     resource_url: profile._resource_url, issuer_url: profile._issuer_url,
     authorization_server_url: profile._issuer_url, scopes_supported: ["xpell:read", "xpell:write"],
   };
+  const origins = new Set([issuer.origin, client.origin]);
   const operatorDigest = createHash("sha256").update(operatorToken).digest();
   const owner = (req, res, next) => {
     res.setHeader("Cache-Control", "no-store");
@@ -258,55 +267,104 @@ export async function createEcho({ configPath, router, workFolder }) {
   };
 
   let handler;
-  let confirming;
+  let authLoading;
+  let deciding;
+
+  async function prepare(op, args) {
+    const grant = requestGrant.getStore();
+    const proposal = await withEchoWriteGrant(profile, grant, async () => {
+      if (op === "ack-processed") {
+        const claim = module.currentClaim();
+        if (!claim || claim.message_id !== args.message_id) throw new Error("No current Echo claim");
+        return actions.prepare(op, {
+          ...args, attempt_id: claim.dispatch._attempt_id, receipt_id: claim.receipt_id,
+        }, grant, claim.dispatch._claim_expires_at);
+      }
+      return actions.prepare(op, args, grant);
+    });
+    if (!proposal) throw new Error("An active Echo OAuth write grant is required");
+    return proposal;
+  }
+
+  async function decide(id, decision, grant, expectedApproval) {
+    if (!handler || deciding || !grant) return null;
+    const action = actions.inspect(id);
+    const bound = actions.grant(id);
+    if (!action || action.status !== "pending" || grant.grant_id !== bound?.grant_id
+      || grant.family_id !== bound.family_id
+      || (expectedApproval !== undefined && expectedApproval !== action.approval)) return null;
+    deciding = withEchoWriteGrant(profile, grant, async () => {
+      if (decision === "cancel") return actions.cancel(id, action.approval);
+      return actions.confirm(id, action.approval, (approved) => module.executeApproved(approved));
+    });
+    try {
+      return await deciding;
+    } finally {
+      deciding = undefined;
+    }
+  }
+
   return {
+    path,
     module,
-    routes(app) {
+    routes(app, web) {
+      // XNode loads modules after route composition. Core preserves the first XAuth registration.
+      authLoading = _x.loadModuleAsync(auth);
+      void authLoading.catch(() => {});
       // Point XNode's existing OAuth routes at this resource while keeping its generic MCP route disabled.
       const existing = Settings.get("mcp");
       if (existing.enabled || existing.path !== "/mcp") {
         throw new Error("Echo requires XNode's default, disabled /mcp route");
       }
-      Settings.set("mcp", { ...settings, path: "/mcp", enabled: false });
+      Settings.set("mcp", { ...existing, ...settings, path: "/mcp", enabled: false });
       app.get(getXpellMCPProtectedResourceMetadataPath(path), (_req, res) => {
         res.setHeader("Cache-Control", "no-store");
         res.json(createXpellMCPProtectedResourceMetadata(settings));
       });
-      app.all(path, async (req, res) => {
+      app.all(path, web.wrapOAuthMCP(async (req, res) => {
         if (!handler) return res.sendStatus(503);
+        if (req.path !== path || resolveXpellMCPRequestOrigin(req) !== issuer.origin) return res.sendStatus(404);
+        if (req.headers.origin !== undefined && !origins.has(req.headers.origin)) return res.sendStatus(403);
+        let access;
         try {
-          verify_jwt(readBearerToken(req) ?? "", get_oauth_mcp_access_token_jwt_config(settings.issuer_url));
+          access = readEchoAccess(readBearerToken(req) ?? "", profile);
         } catch {
           res.setHeader("WWW-Authenticate", createXpellMCPWWWAuthenticateChallenge(settings, req));
           return res.sendStatus(401);
         }
-        return handler(req, res, req.body);
-      });
+        return requestGrant.run(echoGrant(access, profile), () => handler(req, res, req.body));
+      }));
       app.get("/xnet-mcp-actions/:id", owner, (req, res) => {
         const action = actions.inspect(req.params.id);
         if (!action) return res.sendStatus(404);
         res.json(action);
       });
       app.post("/xnet-mcp-actions/:id/confirm", owner, async (req, res) => {
-        if (!handler || confirming) return res.sendStatus(409);
-        confirming = actions.confirm(req.params.id, req.body?.approval, (action) => module.executeApproved(action));
-        try {
-          const action = await confirming;
-          if (!action) return res.sendStatus(409);
-          res.status(action.status === "executed" ? 200 : 502).json(action);
-        } finally {
-          confirming = undefined;
-        }
+        if (typeof req.body?.approval !== "string") return res.sendStatus(409);
+        const id = req.params.id;
+        const action = await decide(id, "confirm", actions.grant(id), req.body.approval);
+        if (!action) return res.sendStatus(409);
+        res.status(action.status === "executed" ? 200 : 502).json(action);
+      });
+      app.post("/xnet-mcp-actions/:id/cancel", owner, async (req, res) => {
+        if (typeof req.body?.approval !== "string") return res.sendStatus(409);
+        const id = req.params.id;
+        const action = await decide(id, "cancel", actions.grant(id), req.body.approval);
+        if (!action) return res.sendStatus(409);
+        res.json(action);
       });
     },
-    start(routerUrl) {
+    async start(routerUrl) {
+      await authLoading;
+      if (_x.getModule("xauth") !== auth) throw new Error("Echo XAuth was not registered");
       module.url = routerUrl;
-      exposeEcho(registry, module, actions);
+      const registry = await createEchoRegistry(module, prepare,
+        (id, decision) => decide(id, decision, requestGrant.getStore()));
       handler = createXpellMCPRequestHandler({ _registry: registry, _settings: { ...settings, enabled: true } });
     },
     async stop() {
       handler = undefined;
-      await confirming;
+      await deciding;
       await module.close();
       actions.close();
     },

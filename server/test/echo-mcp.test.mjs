@@ -1,22 +1,22 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
+import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
-import { sign_jwt } from "@xpell/node";
+import { sign_jwt, verify_jwt } from "@xpell/node";
 
 import { writeEchoFixture } from "./agents/echo-fixture.mjs";
 import { openAdmin, startRouter } from "./router-harness.mjs";
 
 const execute = promisify(execFile);
 const agentPath = (name) => fileURLToPath(new URL(`./agents/${name}.mjs`, import.meta.url));
-const testIssuer = "https://xnet-development.example";
-const testClient = "https://chatgpt.example/oauth/client.json";
 const message = "Local Echo to Agent A";
 const replyText = "Hello Echo, Agent A processed your message.";
 const allTools = [
@@ -24,11 +24,29 @@ const allTools = [
   "echo_list_agents", "echo_read_inbox", "echo_send",
 ];
 
+async function openClientMetadata(t) {
+  const server = createServer((req, res) => {
+    if (req.url !== "/client.json") return res.writeHead(404).end();
+    const base = `http://127.0.0.1:${server.address().port}`;
+    res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({
+      client_id: base + "/client.json", client_name: "Synthetic Echo client",
+      redirect_uris: [base + "/callback"], token_endpoint_auth_methods_supported: ["none"],
+    }));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => new Promise((done) => server.close(done)));
+  return `http://127.0.0.1:${server.address().port}`;
+}
+
 test("Echo XMCP isolates identity and prepares owner Actions for the durable CLI round trip", { timeout: 35_000 }, async (t) => {
   const workFolder = await mkdtemp(join(tmpdir(), "xnet-echo-"));
   let router;
   try {
-    const { profile, profilePath, routerPath } = await writeEchoFixture(workFolder, testIssuer, testClient);
+    const testIssuer = await openClientMetadata(t);
+    const testClient = testIssuer + "/client.json";
+    const password = randomBytes(32).toString("hex");
+    const { profile, profilePath, routerPath } = await writeEchoFixture(workFolder, testIssuer, testClient, password);
     const jwtSecret = randomBytes(32).toString("hex");
     const operatorToken = randomBytes(32).toString("hex");
     const env = {
@@ -43,16 +61,71 @@ test("Echo XMCP isolates identity and prepares owner Actions for the durable CLI
         scope: "xpell:read xpell:write", client_id: testClient, ...overrides,
       }, { _secret: jwtSecret, _issuer: issuer, _expires_in: "5m" });
     }
-    const token = bearer();
     router = await startRouter(t, workFolder, env);
     const admin = await openAdmin(t, router.viewerOrigin);
+    const forwarded = { "X-Forwarded-Host": new URL(testIssuer).host, "X-Forwarded-Proto": "http" };
+    async function getGrant(scope, wrongPassword = false) {
+      const verifier = randomBytes(32).toString("base64url");
+      const redirect = testIssuer + "/callback";
+      const state = randomBytes(16).toString("hex");
+      const args = new URLSearchParams({
+        response_type: "code", client_id: testClient, redirect_uri: redirect,
+        code_challenge: createHash("sha256").update(verifier).digest("base64url"),
+        code_challenge_method: "S256", resource: profile._resource_url, scope, state,
+      });
+      const authorize = await fetch(`${router.viewerOrigin}/oauth/authorize?${args}`, { headers: forwarded });
+      assert.equal(authorize.status, 200);
+      const requestId = (await authorize.text()).match(/name="request_id" value="([^"]+)"/)?.[1];
+      assert.ok(requestId);
+      const login = await fetch(`${router.viewerOrigin}/oauth/login`, {
+        method: "POST", headers: forwarded,
+        body: new URLSearchParams({
+          request_id: requestId, email: profile._login_email,
+          password: wrongPassword ? "synthetic-wrong-password" : password,
+        }),
+      });
+      if (wrongPassword) {
+        assert.equal(login.status, 400);
+        assert.equal(login.headers.get("set-cookie"), null);
+        return;
+      }
+      assert.equal(login.status, 200);
+      assert.match(await login.text(), /synthetic-echo-operator/);
+      const cookie = login.headers.get("set-cookie").split(";")[0];
+      const consent = await fetch(`${router.viewerOrigin}/oauth/authorize/consent`, {
+        method: "POST", headers: { ...forwarded, Cookie: cookie }, redirect: "manual",
+        body: new URLSearchParams({ request_id: requestId, action: "authorize" }),
+      });
+      assert.equal(consent.status, 302);
+      const location = new URL(consent.headers.get("location"));
+      assert.equal(location.searchParams.get("state"), state);
+      assert.equal(location.searchParams.get("iss"), testIssuer);
+      const tokens = await fetch(`${router.viewerOrigin}/oauth/token`, {
+        method: "POST", headers: forwarded,
+        body: new URLSearchParams({
+          grant_type: "authorization_code", code: location.searchParams.get("code"),
+          client_id: testClient, redirect_uri: redirect, resource: profile._resource_url, code_verifier: verifier,
+        }),
+      });
+      assert.equal(tokens.status, 200);
+      const result = await tokens.json();
+      const verified = verify_jwt(result.access_token, { _secret: jwtSecret, _issuer: testIssuer });
+      assert.equal(verified._clearance_level, 0);
+      assert.equal(verified._user_id, profile._user_id);
+      assert.equal(verified._account_id, profile._account_id);
+      assert.ok(verified.grant_id && verified.family_id);
+      return result;
+    }
+    await getGrant("xpell:read xpell:write", true);
+    const live = await getGrant("xpell:read xpell:write");
+    const token = live.access_token;
     let rpcId = 0;
 
     async function rpc(method, params, access = token) {
       const resp = await fetch(`${router.viewerOrigin}/xnet-mcp`, {
         method: "POST",
         headers: {
-          "Content-Type": "application/json", Accept: "application/json, text/event-stream",
+          ...forwarded, "Content-Type": "application/json", Accept: "application/json, text/event-stream",
           ...(access && { Authorization: `Bearer ${access}` }),
         },
         body: JSON.stringify({ jsonrpc: "2.0", id: ++rpcId, method, params }),
@@ -102,7 +175,15 @@ test("Echo XMCP isolates identity and prepares owner Actions for the durable CLI
     assert.match(unauthenticated.challenge, /oauth-protected-resource\/xnet-mcp/);
     assert.equal((await rpc("tools/list", {}, bearer({}, "https://wrong-issuer.example"))).status, 401);
     assert.equal((await rpc("tools/list", {}, bearer({ resource: "https://wrong-resource.example" }))).status, 401);
-    assert.deepEqual((await rpc("tools/list", {})).tools.map(({ name }) => name).sort(), allTools);
+    const listed = (await rpc("tools/list", {})).tools;
+    assert.deepEqual(listed.filter(({ _meta }) => !_meta?.ui?.visibility).map(({ name }) => name).sort(), allTools);
+    const appOnly = listed.filter(({ _meta }) => _meta?.ui?.visibility?.join() === "app");
+    assert.deepEqual(appOnly.map(({ name }) => name).sort(), ["echo_cancel_action", "echo_confirm_action"]);
+    const cardUri = listed.find(({ name }) => name === "echo_send")._meta.ui.resourceUri;
+    assert.equal(cardUri, "ui://xnet-echo/action.html");
+    const card = await rpc("resources/read", { uri: cardUri });
+    assert.equal(card.contents[0].mimeType, "text/html;profile=mcp-app");
+    assert.match(card.contents[0].text, /Review Echo Action/);
     for (const claims of [
       { _user_id: "someone-else" }, { _account_id: "other-account" },
       { client_id: "https://other-client.example/client.json" }, { _clearance_level: 100 },
@@ -114,15 +195,38 @@ test("Echo XMCP isolates identity and prepares owner Actions for the durable CLI
     }
     assert.deepEqual((await rpc("tools/list", {}, bearer({ scope: "xpell:read" }))).tools
       .map(({ name }) => name).sort(), ["echo_delivery_status", "echo_list_agents", "echo_read_inbox"]);
+    assert.ok((await rpc("resources/read", { uri: cardUri }, bearer({ scope: "xpell:read" }))).error);
     assert.deepEqual(await call("echo_list_agents"), { agents: ["agent-a"] });
     assert.deepEqual(await call("echo_read_inbox"), { messages: [] });
     assert.equal((await callResult("echo_send", { recipient: "agent-b", text: message })).isError, true);
+    // A correctly signed token still requires an active XAuth grant for a write.
+    assert.equal((await callResult("echo_send", { recipient: "agent-a", text: message }, bearer())).isError, true);
+
+    const other = await getGrant("xpell:read xpell:write");
+    const cancelled = await call("echo_send", { recipient: "agent-a", text: "Cancel this message" });
+    assert.equal((await callResult("echo_confirm_action", { action_id: cancelled.action_id }, other.access_token)).isError, true);
+    assert.ok((await callResult("echo_confirm_action", { action_id: cancelled.action_id },
+      bearer({ scope: "xpell:read" }))).error);
+    assert.equal((await call("echo_cancel_action", { action_id: cancelled.action_id })).status, "cancelled");
+    assert.equal((await callResult("echo_confirm_action", { action_id: cancelled.action_id })).isError, true);
+    const revoked = await call("echo_send", { recipient: "agent-a", text: "Revoked proposal" }, other.access_token);
+    assert.equal((await fetch(`${router.viewerOrigin}/oauth/revoke`, {
+      method: "POST", headers: forwarded, body: new URLSearchParams({
+        token: other.refresh_token, client_id: testClient, resource: profile._resource_url,
+      }),
+    })).status, 200);
+    assert.equal((await callResult("echo_confirm_action", { action_id: revoked.action_id }, other.access_token)).isError, true);
+    assert.equal((await callResult("echo_send", { recipient: "agent-a", text: message }, other.access_token)).isError, true);
 
     const send = await call("echo_send", { recipient: "agent-a", text: message });
     assert.deepEqual((await admin.snapshot())._messages, []);
     assert.equal((await owner(send.action_id, { approval: "wrong" })).status, 409);
     assert.equal((await owner(send.action_id, { approval: "wrong" }, token)).status, 403);
-    const sent = await approve(send, "send", (terms) => assert.deepEqual(terms, { recipient: "agent-a", text: message }));
+    assert.deepEqual(send.terms, { recipient: "agent-a", text: message });
+    const confirmed = await call("echo_confirm_action", { action_id: send.action_id });
+    assert.equal(confirmed.status, "executed");
+    assert.equal((await callResult("echo_confirm_action", { action_id: send.action_id })).isError, true);
+    const sent = confirmed.result;
 
     const agentEnv = {
       ...process.env, XNET_ROUTER_URL: router.url, XNET_AGENT_CONFIG: routerPath,

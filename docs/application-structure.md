@@ -52,6 +52,10 @@ The committed lockfile pins third-party versions and integrity hashes.
 The application resolves Xpell packages through workspace links.
 [XVibe MIT change](https://github.com/xpell-ai/xvibe/pull/2)
 · [XNet source pin](https://github.com/xpell-ai/xnet/tree/4b0288e3310ae18113a3d613f4578420b5c98b2b)
+· [XNode OAuth source pin](https://github.com/xpell-ai/xnode/tree/ab95713734f3dddb751e6a9251006d128dc1682d)
+
+The opt-in [Echo MCP plugin](echo-mcp.md) uses the pinned XNode admission
+guard and active OAuth grant check.
 
 | Entry point | Resolved runtime dependencies |
 | --- | --- |

@@ -2,8 +2,12 @@ import { randomBytes } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { hash_secret } from "@xpell/node";
 
-export async function writeEchoFixture(folder, issuer, clientId) {
+export async function writeEchoFixture(folder, issuer, clientId, password) {
+  if (!password || password.length < 16 || password.length > 128) {
+    throw new Error("Supply a demo login password of 16 to 128 characters");
+  }
   const router = JSON.parse(await readFile(new URL("./config.json", import.meta.url), "utf8"));
   const { endpoints, grants, routes, tenants } = router._provisioning;
   const endpoint = { ...endpoints[0], _id: "10000000-0000-4000-8000-000000000008", _name: "echo" };
@@ -25,6 +29,7 @@ export async function writeEchoFixture(folder, issuer, clientId) {
     _user_id: "synthetic-echo-operator", _account_id: "synthetic-xnet-development",
     _client_id: clientId, _resource_url: `${issuer}/xnet-mcp`, _issuer_url: issuer,
     _principal_id: principal._principal_id, _router_token: token,
+    _login_email: "echo@example.invalid", _login_password_hash: hash_secret(password),
   };
   const routerPath = join(folder, "router.json");
   const profilePath = join(folder, "echo.json");
@@ -36,5 +41,5 @@ export async function writeEchoFixture(folder, issuer, clientId) {
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const [folder, issuer, clientId] = process.argv.slice(2);
   if (!folder || !issuer || !clientId) throw new Error("Usage: echo-fixture.mjs <folder> <issuer-url> <client-metadata-url>");
-  await writeEchoFixture(folder, issuer, clientId);
+  await writeEchoFixture(folder, issuer, clientId, process.env.XNET_ECHO_FIXTURE_PASSWORD);
 }

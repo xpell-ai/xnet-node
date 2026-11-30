@@ -89,6 +89,7 @@ try {
   }
   if (process.env.XNET_ECHO_CONFIG) {
     echo = await createEcho({ configPath: resolve(process.env.XNET_ECHO_CONFIG), router, workFolder });
+    node._web_server.protectOAuthMCP(echo.path);
   }
   await node.start({
     _work_folder: workFolder,
@@ -121,7 +122,7 @@ try {
     const url = await router.start();
     console.log(`[xnet-node] Router ready at ${url}`);
     if (echo) {
-      echo.start(url);
+      await echo.start(url);
       console.log(`[xnet-node] Echo MCP ready at http://${host}:${address.port}/xnet-mcp`);
     }
   }
