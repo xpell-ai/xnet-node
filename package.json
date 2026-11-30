@@ -7,7 +7,10 @@
     "node": "^22.12.0 || ^24.0.0"
   },
   "dependencies": {
-    "@xpell/xnet": "workspace:0.2.0"
+    "@xpell/node": "workspace:2.0.9",
+    "@xpell/ui": "workspace:2.0.9",
+    "@xpell/xnet": "workspace:0.2.0",
+    "better-sqlite3": "12.11.1"
   },
   "scripts": {
     "setup:xpell": "node server/setup-xpell.mjs",

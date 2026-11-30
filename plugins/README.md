@@ -10,3 +10,5 @@ and home view rendered by the XMV Viewer.
 
 The [Router plugin](router/server/router.mjs) composes the existing XNet
 gateway and SQLite mailbox. See the [Router and test agents](../docs/application-structure.md#run-the-router-and-test-agents).
+It also owns the [native Admin Console](router/xvm/xnet-admin/app.json),
+which the existing Viewer loads from ServerXVM.

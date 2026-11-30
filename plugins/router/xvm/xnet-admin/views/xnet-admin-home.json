@@ -1,0 +1,93 @@
+{
+  "_id": "xnet-admin-home",
+  "_type": "view",
+  "_theme": "light",
+  "class": "xnet-admin",
+  "_children": [
+    {
+      "_type": "header",
+      "class": "xnet-admin-header",
+      "_children": [
+        { "_type": "div", "_children": [
+          { "_type": "a", "href": "/index.html", "class": "xnet-admin-home-link", "_text": "XNet Node" },
+          { "_type": "h1", "_text": "XNet Admin Console" }
+        ] },
+        { "_type": "div", "class": "xnet-admin-status", "_children": [
+          { "_type": "div", "_children": [
+            { "_type": "span", "_text": "Router" },
+            { "_type": "p", "_id": "xnet-admin-router-status", "role": "status", "_text": "Checking…" }
+          ] },
+          { "_type": "div", "_children": [
+            { "_type": "span", "_text": "Viewer connection" },
+            { "_type": "p", "_id": "xnet-admin-viewer-status", "role": "status", "_text": "Connecting…" }
+          ] },
+          { "_type": "div", "class": "xnet-admin-theme", "_children": [
+            { "_type": "label", "for": "xnet-admin-theme", "_text": "Theme" },
+            {
+              "_type": "select",
+              "_id": "xnet-admin-theme",
+              "_data_source": "xui.theme",
+              "_on_data": { "_op": "select-value", "_params": { "value": "$data" } },
+              "_options": [
+                { "label": "Light", "value": "light" },
+                { "label": "Dark", "value": "dark" }
+              ],
+              "_on": { "change": {
+                "_module": "xui", "_op": "set-theme", "_params": { "_theme": "$event.target.value" }
+              } }
+            }
+          ] }
+        ] }
+      ]
+    },
+    {
+      "_type": "section",
+      "class": "xnet-admin-panel",
+      "aria-labelledby": "xnet-admin-agents-heading",
+      "_children": [
+        { "_type": "h2", "_id": "xnet-admin-agents-heading", "_text": "Agents" },
+        { "_type": "div", "class": "xnet-admin-scroll", "_children": [
+          {
+            "_type": "table",
+            "_id": "xnet-admin-agents",
+            "aria-label": "Agents",
+            "_data_source": "xnet-admin.agents",
+            "_empty_text": "No agents provisioned.",
+            "_columns": [
+              { "_key": "_name", "_label": "Agent" },
+              { "_key": "_endpoint_id", "_label": "Endpoint ID" },
+              { "_key": "_registration_state", "_label": "Registration" },
+              { "_key": "_connection_state", "_label": "Connection" }
+            ]
+          }
+        ] }
+      ]
+    },
+    {
+      "_type": "section",
+      "class": "xnet-admin-panel",
+      "aria-labelledby": "xnet-admin-messages-heading",
+      "_children": [
+        { "_type": "h2", "_id": "xnet-admin-messages-heading", "_text": "Recent messages" },
+        { "_type": "div", "class": "xnet-admin-scroll", "_children": [
+          {
+            "_type": "table",
+            "_id": "xnet-admin-messages",
+            "aria-label": "Recent messages",
+            "_data_source": "xnet-admin.messages",
+            "_empty_text": "No messages yet.",
+            "_columns": [
+              { "_key": "_message_id", "_label": "Message ID" },
+              { "_key": "_type", "_label": "Type" },
+              { "_key": "_source", "_label": "From" },
+              { "_key": "_destination", "_label": "To" },
+              { "_key": "_state", "_label": "Delivery" },
+              { "_key": "_receipt_id", "_label": "Processing receipt" },
+              { "_key": "_acknowledged_at", "_label": "Acknowledged" }
+            ]
+          }
+        ] }
+      ]
+    }
+  ]
+}

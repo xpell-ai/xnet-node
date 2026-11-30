@@ -3,6 +3,7 @@
 XNet Node runs a full XNode instance and a read-only XMV Viewer on the same
 loopback listener. The optional Router plugin adds authenticated agent
 messaging through a separate loopback listener and a durable SQLite mailbox.
+The same Viewer hosts the read-only XNet Admin Console.
 
 | Directory | Ownership |
 | --- | --- |
@@ -98,6 +99,8 @@ Redistribution carries the applicable dependency licenses and notices.
 - The Router integration test runs both test agents as separate processes. It
   verifies credentials, queued delivery, processing in both directions,
   matching ACK receipts after a Router restart, and deduplicated resubmission.
+  It also verifies the Admin app's scoped subscription and read-only snapshots
+  of the queued message and its processing acknowledgment.
 
 ## Run the Router and test agents
 
@@ -133,3 +136,23 @@ under `server/work/`. A successful `status` shows `processed` and the same
 receipt ID printed by the receiver. `XNET_ROUTER_URL`, `XNET_AGENT_CONFIG`
 and `XNET_AGENT_LEDGER` let the test agents use a different Router address,
 fixture or ledger.
+
+## Open the XNet Admin Console
+
+Open **Open XNet Admin Console** in the Viewer, or go directly to
+`http://127.0.0.1:3030/index.html?app=xnet-admin`. The console shows Router
+readiness, agent registration and connection state, and the 50 most recent
+messages with their delivery states and processing receipts. It shows
+**Disabled** when XNet Node starts without Router configuration.
+
+Keep the console open and run the CLI `send` command above. The message
+appears as **Queued**. Run the receiver's `receive` command and the row
+changes to **Processed** with the same receipt ID printed by the receiver.
+Starting the receiver first lets you see the agent connect while it waits
+for a message and go offline when it finishes.
+
+The [XVM app](../plugins/router/xvm/xnet-admin/app.json) binds native XUI
+tables to XData. The Viewer reads a scoped Wormholes v2 snapshot. Committed
+mailbox changes and agent disconnects notify the subscribed console to
+refresh it. The snapshot reads the pinned XNet schema through a read-only
+SQLite connection and contains agent, delivery and receipt metadata.

@@ -3,10 +3,15 @@ import "animate.css";
 import "@xpell/ui/xui.css";
 import "./style.css";
 
-import app from "../../plugins/bootstrap/xvm/xnet-node/app.json";
+import bootstrapApp from "../../plugins/bootstrap/xvm/xnet-node/app.json";
+import adminApp from "../../plugins/router/xvm/xnet-admin/app.json";
 
+const isAdmin = new URLSearchParams(location.search).get("app") === adminApp._app_id;
+const app = isAdmin ? adminApp : bootstrapApp;
+const appOptions = isAdmin ? (await import("../../plugins/router/client/admin.js")).adminViewerOptions(app) : {};
 const protocol = location.protocol === "https:" ? "wss:" : "ws:";
 const client = await XUIRuntime.loadApp({
+  ...appOptions,
   _app_id: app._app_id,
   _env: app._env,
   _wormhole_url: `${protocol}//${location.host}/wh/v2`,
