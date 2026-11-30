@@ -1,12 +1,9 @@
 .xnet-admin {
-  --admin-ink: #1b2736;
-  --admin-muted: #516070;
-  --admin-line: #e0e7ef;
   box-sizing: border-box;
   min-height: 100dvh;
   padding: 2.5rem max(1.25rem, calc((100% - 86rem) / 2));
-  background: #f5f7fa;
-  color: var(--admin-ink);
+  background: var(--x-bg);
+  color: var(--x-text);
   font-family: system-ui, sans-serif;
 }
 
@@ -27,7 +24,7 @@
 }
 
 .xnet-admin-home-link {
-  color: #205b83;
+  color: var(--x-accent);
   font-size: .9rem;
   font-weight: 650;
   text-underline-offset: .2em;
@@ -42,13 +39,13 @@
 .xnet-admin-status > div {
   min-width: 8.75rem;
   padding: .7rem .9rem;
-  border: 1px solid var(--admin-line);
+  border: 1px solid var(--x-border);
   border-radius: .6rem;
-  background: white;
+  background: var(--x-panel);
 }
 
-.xnet-admin-status span {
-  color: var(--admin-muted);
+.xnet-admin-status :is(span, label) {
+  color: var(--x-text-muted);
   font-size: .75rem;
   font-weight: 600;
 }
@@ -59,13 +56,28 @@
   font-weight: 700;
 }
 
+.xnet-admin-theme select {
+  display: block;
+  width: 100%;
+  margin-top: .25rem;
+  padding: .25rem .4rem;
+  border: 1px solid var(--x-border-strong);
+  border-radius: var(--x-radius-sm);
+  background: var(--x-input);
+  color: var(--x-text);
+  font: inherit;
+}
+
+.xnet-admin-theme select:focus-visible { outline: 2px solid var(--x-focus); }
+:root[data-theme="dark"] .xnet-admin-theme select { color-scheme: dark; }
+
 .xnet-admin-panel {
   min-width: 0;
   margin-bottom: 1.25rem;
   overflow: hidden;
-  border: 1px solid var(--admin-line);
+  border: 1px solid var(--x-border);
   border-radius: .75rem;
-  background: white;
+  background: var(--x-panel);
 }
 
 .xnet-admin-panel h2 {
@@ -85,19 +97,19 @@
 .xnet-admin .xtable :is(th, td) {
   padding: .75rem 1.1rem;
   border: 0;
-  border-top: 1px solid var(--admin-line);
+  border-top: 1px solid var(--x-border);
   text-align: left;
 }
 
 .xnet-admin .xtable th {
-  background: #edf2f7;
-  color: var(--admin-muted);
+  background: var(--x-surface-2);
+  color: var(--x-text-muted);
   white-space: nowrap;
   font-weight: 650;
 }
 
-.xnet-admin .xtable td { background: white; }
-.xnet-admin .xtable tr:nth-child(even) td { background: #f8fafc; }
+.xnet-admin .xtable td { background: var(--x-panel); color: var(--x-text); }
+.xnet-admin .xtable tr:nth-child(even) td { background: var(--x-bg-muted); }
 
 #xnet-admin-agents td:nth-child(2),
 #xnet-admin-messages td:is(:first-child, :nth-child(6)) {

@@ -1,6 +1,7 @@
 {
   "_id": "xnet-admin-home",
   "_type": "view",
+  "_theme": "light",
   "class": "xnet-admin",
   "_children": [
     {
@@ -19,6 +20,22 @@
           { "_type": "div", "_children": [
             { "_type": "span", "_text": "Viewer connection" },
             { "_type": "p", "_id": "xnet-admin-viewer-status", "role": "status", "_text": "Connecting…" }
+          ] },
+          { "_type": "div", "class": "xnet-admin-theme", "_children": [
+            { "_type": "label", "for": "xnet-admin-theme", "_text": "Theme" },
+            {
+              "_type": "select",
+              "_id": "xnet-admin-theme",
+              "_data_source": "xui.theme",
+              "_on_data": { "_op": "select-value", "_params": { "value": "$data" } },
+              "_options": [
+                { "label": "Light", "value": "light" },
+                { "label": "Dark", "value": "dark" }
+              ],
+              "_on": { "change": {
+                "_module": "xui", "_op": "set-theme", "_params": { "_theme": "$event.target.value" }
+              } }
+            }
           ] }
         ] }
       ]
