@@ -1,7 +1,8 @@
 # XNet Node application structure
 
 XNet Node runs a full XNode instance and a read-only XMV Viewer on the same
-loopback listener. The bootstrap demonstrates the Xpell runtime and transport.
+loopback listener. The optional Router plugin adds authenticated agent
+messaging through a separate loopback listener and a durable SQLite mailbox.
 
 | Directory | Ownership |
 | --- | --- |
@@ -45,20 +46,23 @@ and assembles unpublished workspace packages in `.xpell-local/`.
 Core, Node Core, XMCP, XNode and XUI use the `2.0.9` version in their local
 manifests. Their pinned source manifests declare `2.0.8`. XVibe uses its
 merged `2.0.9` MIT manifest and File Service keeps its independent `0.1.0`
-version. The committed lockfile pins third-party versions and integrity hashes.
-The host and Viewer resolve Xpell packages through workspace links.
+version. The Router uses the merged MIT source of XNet `0.2.0`.
+The committed lockfile pins third-party versions and integrity hashes.
+The application resolves Xpell packages through workspace links.
 [XVibe MIT change](https://github.com/xpell-ai/xvibe/pull/2)
+· [XNet source pin](https://github.com/xpell-ai/xnet/tree/4b0288e3310ae18113a3d613f4578420b5c98b2b)
 
 | Entry point | Resolved runtime dependencies |
 | --- | --- |
 | `@xpell/node` | `@xpell/core`, `@xpell/node-core`, `@xpell/vibe`, `@xpell/mcp`, `@xpell/file-service`, and the full XNode server dependencies. |
 | `@xpell/ui` | `@xpell/core` and `animate.css` peers, with File Service's browser entry point. |
 | `@xpell/vibe` and `@xpell/mcp` | Node Core and Core, plus XMCP's MCP SDK server and Node packages and Zod. |
+| `@xpell/xnet/server` and `@xpell/xnet/client` | `@xpell/core` and `@xpell/node` peers. The server uses the existing `better-sqlite3` 12.11.1 pin. |
 
-`pnpm --filter @xnet-node/host --filter @xnet-node/viewer list --prod --depth 999 --json`
+`pnpm --filter xnet-node --filter @xnet-node/host --filter @xnet-node/viewer list --prod --depth 999 --json`
 enumerates the installed runtime graph. On the verified macOS arm64 install,
-the graph resolved **144 package instances** after deduplicating their real
-paths. Installed manifests declared 125 MIT, seven ISC, six Apache-2.0,
+the graph resolved **145 package instances** after deduplicating their real
+paths. Installed manifests declared 126 MIT, seven ISC, six Apache-2.0,
 three BSD-3-Clause and one BSD-2-Clause. `rc` and `expand-template` each offer
 an MIT option and include its text. The notice for `data-uri-to-buffer` is in
 its README. These terms permit combining the dependencies with the MIT app.
@@ -81,8 +85,6 @@ Redistribution carries the applicable dependency licenses and notices.
   rejects other commands, app scopes and unexpected top-level command fields.
   The Viewer attempts an upstream Studio skill sync during startup. The
   gateway denies it while the read-only Viewer continues normally.
-- XNet messaging, federation, and external providers are outside the scope
-  of this local bootstrap.
 
 ## Verification
 
@@ -93,3 +95,41 @@ Redistribution carries the applicable dependency licenses and notices.
   ServerXVM home view and observed successful correlated replies for
   `get-app`, `get-view`, `subscribe` and `ping`. It also verified the Studio
   denial and the final visible pong status.
+- The Router integration test runs both test agents as separate processes. It
+  verifies credentials, queued delivery, processing in both directions,
+  matching ACK receipts after a Router restart, and deduplicated resubmission.
+
+## Run the Router and test agents
+
+After the build, start XNet Node with the synthetic test configuration from
+the repository root.
+
+```sh
+XNET_ROUTER_CONFIG="$PWD/server/test/agents/config.json" pnpm start
+```
+
+The Router listens at `ws://127.0.0.1:3031/wh/v2`. `XNET_ROUTER_PORT`
+changes that port. The Viewer continues to use `PORT` for its own listener.
+The Router provisions the fixture routes and grants when it creates
+`xnet-mailbox.sqlite` in the XNet work directory. Subsequent starts reopen
+the mailbox and take the authentication credentials from the configured file.
+
+Run the agents in another terminal. Copy the message ID printed by `send`
+into the `status` command.
+
+```sh
+node server/test/agents/agent-a.mjs connect
+node server/test/agents/agent-a.mjs send hello-a-1 'Hello from Agent A'
+node server/test/agents/agent-b.mjs receive
+node server/test/agents/agent-a.mjs status 'MESSAGE_ID_FROM_SEND'
+```
+
+Both agents support all four commands. Use a new message key for a new
+message. Reusing a key with the same payload returns the original message ID.
+`receive` waits up to ten seconds for work and uses `XNetClient` to register,
+receive and ACK. It commits the message text and its processing receipt in
+the same SQLite write before acknowledging. Each agent has its own ledger
+under `server/work/`. A successful `status` shows `processed` and the same
+receipt ID printed by the receiver. `XNET_ROUTER_URL`, `XNET_AGENT_CONFIG`
+and `XNET_AGENT_LEDGER` let the test agents use a different Router address,
+fixture or ledger.

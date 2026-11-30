@@ -7,3 +7,6 @@ host. See the [application structure](../docs/application-structure.md).
 
 The [bootstrap plugin](bootstrap/xvm/xnet-node/app.json) owns the app manifest
 and home view rendered by the XMV Viewer.
+
+The [Router plugin](router/server/router.mjs) composes the existing XNet
+gateway and SQLite mailbox. See the [Router and test agents](../docs/application-structure.md#run-the-router-and-test-agents).

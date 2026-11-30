@@ -1,0 +1,143 @@
+{
+  "_claim_key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "_credentials": [
+    {
+      "_token": "synthetic-xnet-agent-a",
+      "_principal": {
+        "_tenant_id": "10000000-0000-4000-8000-000000000001",
+        "_principal_id": "10000000-0000-4000-8000-000000000004"
+      },
+      "_expires_at": 4102444800000
+    },
+    {
+      "_token": "synthetic-xnet-agent-b",
+      "_principal": {
+        "_tenant_id": "10000000-0000-4000-8000-000000000001",
+        "_principal_id": "10000000-0000-4000-8000-000000000005"
+      },
+      "_expires_at": 4102444800000
+    }
+  ],
+  "_provisioning": {
+    "tenants": [
+      "10000000-0000-4000-8000-000000000001"
+    ],
+    "endpoints": [
+      {
+        "_id": "10000000-0000-4000-8000-000000000002",
+        "_address": {
+          "_tenant_id": "10000000-0000-4000-8000-000000000001",
+          "_endpoint_id": "10000000-0000-4000-8000-000000000002"
+        },
+        "_kind": "agent",
+        "_name": "agent-a",
+        "_enabled": true,
+        "_accepted_message_types": [
+          "test.message.v1"
+        ],
+        "_processing_contract": "idempotent-v1"
+      },
+      {
+        "_id": "10000000-0000-4000-8000-000000000003",
+        "_address": {
+          "_tenant_id": "10000000-0000-4000-8000-000000000001",
+          "_endpoint_id": "10000000-0000-4000-8000-000000000003"
+        },
+        "_kind": "agent",
+        "_name": "agent-b",
+        "_enabled": true,
+        "_accepted_message_types": [
+          "test.message.v1"
+        ],
+        "_processing_contract": "idempotent-v1"
+      }
+    ],
+    "accounts": [],
+    "grants": [
+      {
+        "_tenant_id": "10000000-0000-4000-8000-000000000001",
+        "_principal_id": "10000000-0000-4000-8000-000000000004",
+        "_enabled": true,
+        "_permissions": [
+          "submit",
+          "status",
+          "receive",
+          "ack"
+        ],
+        "_source": {
+          "_kind": "endpoint",
+          "_address": {
+            "_tenant_id": "10000000-0000-4000-8000-000000000001",
+            "_endpoint_id": "10000000-0000-4000-8000-000000000002"
+          }
+        },
+        "_receive_endpoint_ids": [
+          "10000000-0000-4000-8000-000000000002"
+        ]
+      },
+      {
+        "_tenant_id": "10000000-0000-4000-8000-000000000001",
+        "_principal_id": "10000000-0000-4000-8000-000000000005",
+        "_enabled": true,
+        "_permissions": [
+          "submit",
+          "status",
+          "receive",
+          "ack"
+        ],
+        "_source": {
+          "_kind": "endpoint",
+          "_address": {
+            "_tenant_id": "10000000-0000-4000-8000-000000000001",
+            "_endpoint_id": "10000000-0000-4000-8000-000000000003"
+          }
+        },
+        "_receive_endpoint_ids": [
+          "10000000-0000-4000-8000-000000000003"
+        ]
+      }
+    ],
+    "routes": [
+      {
+        "_id": "10000000-0000-4000-8000-000000000006",
+        "_tenant_id": "10000000-0000-4000-8000-000000000001",
+        "_version": 1,
+        "_source": {
+          "_kind": "endpoint",
+          "_address": {
+            "_tenant_id": "10000000-0000-4000-8000-000000000001",
+            "_endpoint_id": "10000000-0000-4000-8000-000000000002"
+          }
+        },
+        "_message_type": "test.message.v1",
+        "_destination": {
+          "_tenant_id": "10000000-0000-4000-8000-000000000001",
+          "_endpoint_id": "10000000-0000-4000-8000-000000000003"
+        },
+        "_enabled": true,
+        "_updated_at": 0,
+        "_updated_by": "10000000-0000-4000-8000-000000000004"
+      },
+      {
+        "_id": "10000000-0000-4000-8000-000000000007",
+        "_tenant_id": "10000000-0000-4000-8000-000000000001",
+        "_version": 1,
+        "_source": {
+          "_kind": "endpoint",
+          "_address": {
+            "_tenant_id": "10000000-0000-4000-8000-000000000001",
+            "_endpoint_id": "10000000-0000-4000-8000-000000000003"
+          }
+        },
+        "_message_type": "test.message.v1",
+        "_destination": {
+          "_tenant_id": "10000000-0000-4000-8000-000000000001",
+          "_endpoint_id": "10000000-0000-4000-8000-000000000002"
+        },
+        "_enabled": true,
+        "_updated_at": 0,
+        "_updated_by": "10000000-0000-4000-8000-000000000005"
+      }
+    ]
+  }
+}

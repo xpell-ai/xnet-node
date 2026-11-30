@@ -40,5 +40,11 @@
     "repository": "xpell-ai/xpell-ui",
     "commit": "2d8cdd5a55199bf732373ac3f6aa52cc1ae20370",
     "version": "2.0.9"
+  },
+  {
+    "name": "@xpell/xnet",
+    "repository": "xpell-ai/xnet",
+    "commit": "4b0288e3310ae18113a3d613f4578420b5c98b2b",
+    "version": "0.2.0"
   }
 ]

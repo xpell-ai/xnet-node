@@ -13,7 +13,7 @@ test("full XNode serves the Viewer and applies the Wormholes v2 allowlist", { ti
   const workFolder = await mkdtemp(join(tmpdir(), "xnet-node-"));
   const entrypoint = fileURLToPath(new URL("../main.mjs", import.meta.url));
   const child = spawn(process.execPath, [entrypoint], {
-    env: { ...process.env, PORT: "0", XNET_WORK_FOLDER: workFolder },
+    env: { ...process.env, PORT: "0", XNET_WORK_FOLDER: workFolder, XNET_ROUTER_CONFIG: "" },
     stdio: ["ignore", "pipe", "inherit"],
   });
   const exited = once(child, "exit");
