@@ -16,20 +16,22 @@ another root source directory or changing parent workspace membership.
 
 ## Scope and stop conditions
 
-The initial pilot is a non-runnable scaffold. Use the `xpell-app` skill
-(v1.2.0 for this pilot) and the `xpell-contract` foundation. For separately
-authorized runtime work, consult the applicable `xpell-node` and `xpell-ui`
-skills and verify the selected public package exports against source.
+The local bootstrap uses the approved application structure. Use the
+`xpell-app` skill and the `xpell-contract` foundation. For runtime work,
+consult the applicable `xpell-node` and `xpell-ui` skills and verify the
+selected public package exports against source.
 
-Obtain separate authorization before starting a runnable bootstrap or
-introducing new XNet protocols. Stop if a required entry point, package
-boundary, dependency version, or license remains unresolved. Record the
-decision needed in the [application structure](docs/application-structure.md).
+Obtain separate authorization before introducing XNet protocols, publishing
+packages, or deploying. Stop if a required entry point, package boundary,
+dependency version, or license remains unresolved. Record the decision
+needed in the [application structure](docs/application-structure.md).
 
-## Pilot validation
+## Validation
 
 Use a review branch. Inspect its tracked layout with
 `git ls-tree -r --name-only HEAD`, check patch whitespace with
 `git diff --check main...HEAD`, and verify the original files with
-`git diff --exit-code main...HEAD -- README.md LICENSE`. The scaffold has
-no runtime build or test commands.
+`git diff --exit-code main...HEAD -- README.md LICENSE`. Run the locked
+install, `pnpm build`, and `pnpm test` using the steps in the
+[application structure](docs/application-structure.md). Check the Viewer and
+Wormholes v2 in a browser when changing the startup or transport path.

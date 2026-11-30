@@ -1,5 +1,5 @@
 # Server
 
-This directory is reserved for the XNode host and its explicit composition of
-server modules and application plugins. The server entry point and dependency
-decisions are tracked in the [application structure](../docs/application-structure.md).
+`main.mjs` starts full XNode on loopback, serves the built Viewer and mounts
+XNode's Wormholes v2 WebSocket gateway with the bootstrap allowlist. See the
+[local run instructions](../docs/application-structure.md#run-locally).

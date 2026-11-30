@@ -1,0 +1,12 @@
+{
+  "name": "@xnet-node/host",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node main.mjs",
+    "test": "node --test test/bootstrap.test.mjs"
+  },
+  "dependencies": {
+    "@xpell/node": "workspace:2.0.9"
+  }
+}
