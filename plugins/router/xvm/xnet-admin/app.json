@@ -1,0 +1,8 @@
+{
+  "_app_id": "xnet-admin",
+  "_env": "default",
+  "_title": "XNet Admin Console",
+  "_version": 1,
+  "_meta": { "_version": 1, "_entry_view_id": "xnet-admin-home" },
+  "_config": {}
+}

@@ -12,6 +12,7 @@
       "_type": "p",
       "role": "status",
       "_text": "Checking Wormholes v2 connectivity…"
-    }
+    },
+    { "_type": "a", "href": "/index.html?app=xnet-admin", "_text": "Open XNet Admin Console" }
   ]
 }

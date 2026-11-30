@@ -11,9 +11,18 @@ importers:
 
   .:
     dependencies:
+      '@xpell/node':
+        specifier: workspace:2.0.9
+        version: link:.xpell-local/node
+      '@xpell/ui':
+        specifier: workspace:2.0.9
+        version: link:.xpell-local/ui
       '@xpell/xnet':
         specifier: workspace:0.2.0
         version: link:.xpell-local/xnet
+      better-sqlite3:
+        specifier: 12.11.1
+        version: 12.11.1
 
   .xpell-local/core:
     devDependencies:

@@ -4,6 +4,7 @@ import { createServer } from "node:http";
 import { join } from "node:path";
 
 import { SQLiteXNetStore, createXNetWormholesHost } from "@xpell/xnet/server";
+import { RouterMailbox, openAdminMailbox } from "./admin.mjs";
 
 export async function createRouter({ configPath, workFolder, port }) {
   if (!Number.isInteger(port) || port < 0 || port > 65535) {
@@ -35,13 +36,21 @@ export async function createRouter({ configPath, workFolder, port }) {
     }
   }
 
-  const store = new SQLiteXNetStore({ _db_path: mailbox, _claim_key: key });
+  const store = new RouterMailbox({ _db_path: mailbox, _claim_key: key });
   const host = createXNetWormholesHost({ _store: store, _verify_credential: (token) => credentials.get(token) });
   const listener = createServer((_request, response) => response.writeHead(404).end());
   store.open();
+  let admin;
+  try {
+    admin = openAdminMailbox(mailbox);
+  } catch (error) {
+    store.close();
+    throw error;
+  }
 
   return {
     modules: host.nodeOptions()._modules,
+    snapshot: () => admin.snapshot(host._module.get_readiness()),
     async start() {
       await host.start(listener);
       await new Promise((resolve, reject) => {
@@ -57,6 +66,7 @@ export async function createRouter({ configPath, workFolder, port }) {
       try {
         await host.stop();
       } finally {
+        admin.close();
         if (listener.listening) {
           await new Promise((resolve, reject) => listener.close((error) => error ? reject(error) : resolve()));
         }
