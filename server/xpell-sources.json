@@ -1,0 +1,44 @@
+[
+  {
+    "name": "@xpell/core",
+    "repository": "xpell-ai/xpell-core",
+    "commit": "d24ae3a66d72a536c35525b2a09e6683d30d167f",
+    "version": "2.0.9"
+  },
+  {
+    "name": "@xpell/node-core",
+    "repository": "xpell-ai/xnode-core",
+    "commit": "be709ad0b8043a87b847559f0fcf0386a724ae84",
+    "version": "2.0.9"
+  },
+  {
+    "name": "@xpell/file-service",
+    "repository": "xpell-ai/x-file-service",
+    "commit": "03ff51ab7cc6b7d01cc279704632f7c14799ef60",
+    "version": "0.1.0"
+  },
+  {
+    "name": "@xpell/mcp",
+    "repository": "xpell-ai/xmcp",
+    "commit": "14c0d6bce5e7b67fa79d99ec90b23254d0498946",
+    "version": "2.0.9"
+  },
+  {
+    "name": "@xpell/vibe",
+    "repository": "xpell-ai/xvibe",
+    "commit": "31c211e816ba3fc95d9f15c7b0fc8d625deb0252",
+    "version": "2.0.9"
+  },
+  {
+    "name": "@xpell/node",
+    "repository": "xpell-ai/xnode",
+    "commit": "f9315e3267ccd1adc7d0a553dd359930f5d22602",
+    "version": "2.0.9"
+  },
+  {
+    "name": "@xpell/ui",
+    "repository": "xpell-ai/xpell-ui",
+    "commit": "2d8cdd5a55199bf732373ac3f6aa52cc1ae20370",
+    "version": "2.0.9"
+  }
+]

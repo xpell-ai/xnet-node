@@ -1,0 +1,17 @@
+{
+  "_id": "home",
+  "_type": "view",
+  "class": "xnet-bootstrap",
+  "_children": [
+    {
+      "_type": "h1",
+      "_text": "XNet Node"
+    },
+    {
+      "_id": "wormholes-status",
+      "_type": "p",
+      "role": "status",
+      "_text": "Checking Wormholes v2 connectivity…"
+    }
+  ]
+}

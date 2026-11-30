@@ -1,0 +1,11 @@
+{
+  "_app_id": "xnet-node",
+  "_env": "default",
+  "_title": "XNet Node",
+  "_version": 1,
+  "_meta": {
+    "_version": 1,
+    "_entry_view_id": "home"
+  },
+  "_config": {}
+}

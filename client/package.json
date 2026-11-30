@@ -1,0 +1,16 @@
+{
+  "name": "@xnet-node/viewer",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "vite build"
+  },
+  "dependencies": {
+    "@xpell/core": "workspace:2.0.9",
+    "@xpell/ui": "workspace:2.0.9",
+    "animate.css": "4.1.1"
+  },
+  "devDependencies": {
+    "vite": "8.2.1"
+  }
+}

@@ -1,0 +1,7 @@
+/dist/
+/node_modules/
+/.xpell-local/
+/client/dist/
+/client/node_modules/
+/server/node_modules/
+/server/work/

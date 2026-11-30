@@ -1,0 +1,15 @@
+{
+  "name": "xnet-node",
+  "private": true,
+  "license": "MIT",
+  "packageManager": "pnpm@10.25.0",
+  "engines": {
+    "node": "^22.12.0 || ^24.0.0"
+  },
+  "scripts": {
+    "setup:xpell": "node server/setup-xpell.mjs",
+    "build": "pnpm -r --filter './.xpell-local/*' run build && pnpm --filter @xnet-node/viewer run build",
+    "start": "pnpm --filter @xnet-node/host run start",
+    "test": "pnpm --filter @xnet-node/host run test"
+  }
+}
