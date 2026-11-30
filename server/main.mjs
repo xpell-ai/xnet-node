@@ -89,7 +89,7 @@ try {
   }
   if (process.env.XNET_ECHO_CONFIG) {
     echo = await createEcho({ configPath: resolve(process.env.XNET_ECHO_CONFIG), router, workFolder });
-    node._web_server.protectOAuthMCP(echo.path);
+    echo.configureOAuth(node._web_server);
   }
   await node.start({
     _work_folder: workFolder,

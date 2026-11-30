@@ -3,8 +3,9 @@ import { pathToFileURL } from "node:url";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { hash_secret } from "@xpell/node";
+import { echoOAuthNamespace } from "../../../plugins/echo/server/oauth.mjs";
 
-export async function writeEchoFixture(folder, issuer, clientId, password) {
+export async function writeEchoFixture(folder, origin, clientId, password) {
   if (!password || password.length < 16 || password.length > 128) {
     throw new Error("Supply a demo login password of 16 to 128 characters");
   }
@@ -27,7 +28,7 @@ export async function writeEchoFixture(folder, issuer, clientId, password) {
 
   const profile = {
     _user_id: "synthetic-echo-operator", _account_id: "synthetic-xnet-development",
-    _client_id: clientId, _resource_url: `${issuer}/xnet-mcp`, _issuer_url: issuer,
+    _client_id: clientId, _resource_url: `${origin}/xnet-mcp`, _issuer_url: origin + echoOAuthNamespace._issuer_path,
     _principal_id: principal._principal_id, _router_token: token,
     _login_email: "echo@example.invalid", _login_password_hash: hash_secret(password),
   };
@@ -39,7 +40,7 @@ export async function writeEchoFixture(folder, issuer, clientId, password) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const [folder, issuer, clientId] = process.argv.slice(2);
-  if (!folder || !issuer || !clientId) throw new Error("Usage: echo-fixture.mjs <folder> <issuer-url> <client-metadata-url>");
-  await writeEchoFixture(folder, issuer, clientId, process.env.XNET_ECHO_FIXTURE_PASSWORD);
+  const [folder, origin, clientId] = process.argv.slice(2);
+  if (!folder || !origin || !clientId) throw new Error("Usage: echo-fixture.mjs <folder> <origin-url> <client-metadata-url>");
+  await writeEchoFixture(folder, origin, clientId, process.env.XNET_ECHO_FIXTURE_PASSWORD);
 }

@@ -1,12 +1,7 @@
-# Review template for an owner-approved XNet hostname. Replace xnet.example.invalid
-# throughout before preflight. Keep local inspection, Full Capture and exports off.
+# Prepend these two rules to the existing public endpoint policy after approval.
+# Retain every existing Pulse and webhook rule. Replace xnet.example.invalid
+# with the existing public hostname. This file does not define a standalone policy.
 on_http_request:
-  - name: Default-deny XNet
-    actions:
-      - type: set-vars
-        config:
-          vars:
-            - xnet_allowed: false
   - name: Admit exact XNet OAuth and MCP routes
     expressions:
       - >-
@@ -21,9 +16,9 @@ on_http_request:
           req.headers['x-forwarded-proto'] == ['https']) &&
         (
           (req.method == 'GET' && req.url.query == '' &&
-            req.url.path in ['/.well-known/oauth-authorization-server',
+            req.url.path in ['/.well-known/oauth-authorization-server/xnet',
               '/.well-known/oauth-protected-resource/xnet-mcp']) ||
-          (req.method == 'GET' && req.url.path == '/oauth/authorize' &&
+          (req.method == 'GET' && req.url.path == '/xnet/oauth/authorize' &&
             req.url.query.size() <= 4096 &&
             req.url.query.matches('^([a-z_]+=([A-Za-z0-9._~+/=:-]|%[0-9A-Fa-f]{2})+&){7,8}[a-z_]+=([A-Za-z0-9._~+/=:-]|%[0-9A-Fa-f]{2})+$') &&
             req.url.query_params.size() == ('ui_locales' in req.url.query_params ? 9 : 8) &&
@@ -49,19 +44,22 @@ on_http_request:
                 (!('origin' in req.headers) || req.headers['origin'] == ['https://chatgpt.com'] ||
                   req.headers['origin'] == ['https://xnet.example.invalid'])) ||
               (req.headers['content-type'][0].matches('(?i)^application/x-www-form-urlencoded( *; *charset=utf-8)?$') &&
-                (req.url.path in ['/oauth/token','/oauth/revoke'] ||
-                  (req.url.path in ['/oauth/login','/oauth/authorize/consent'] &&
+                (req.url.path in ['/xnet/oauth/token','/xnet/oauth/revoke'] ||
+                  (req.url.path in ['/xnet/oauth/login','/xnet/oauth/authorize/consent'] &&
                     'origin' in req.headers && req.headers['origin'] == ['https://xnet.example.invalid'])))
             ))
         )
     actions:
-      - type: set-vars
+      - type: forward-internal
         config:
-          vars:
-            - xnet_allowed: true
-  - name: Deny other traffic
+          url: https://xnet-development.internal
+          on_error: halt
+  - name: Reject unmatched XNet requests
     expressions:
-      - "vars.xnet_allowed == false"
+      - >-
+        req.url.path in ['/xnet-mcp', '/.well-known/oauth-authorization-server/xnet',
+          '/.well-known/oauth-protected-resource/xnet-mcp'] ||
+        req.url.path.startsWith('/xnet/oauth/')
     actions:
       - type: custom-response
         config:

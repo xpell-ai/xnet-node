@@ -14,7 +14,9 @@ import { z } from "zod";
 
 import { openEchoActions } from "./actions.mjs";
 import { createEchoRegistry } from "./exposure.mjs";
-import { chatGPTClient, createEchoAuth, echoGrant, echoIdentity, readEchoAccess, withEchoWriteGrant } from "./oauth.mjs";
+import {
+  chatGPTClient, createEchoAuth, echoGrant, echoIdentity, echoOAuthNamespace, readEchoAccess, withEchoWriteGrant,
+} from "./oauth.mjs";
 
 const path = "/xnet-mcp";
 const messageType = "test.message.v1";
@@ -228,7 +230,8 @@ export async function createEcho({ configPath, router, workFolder }) {
   const client = new URL(profile._client_id);
   const local = (url) => url.protocol === "http:" && ["localhost", "127.0.0.1"].includes(url.hostname);
   const localIssuer = local(issuer);
-  if ((!localIssuer && issuer.protocol !== "https:") || issuer.origin !== profile._issuer_url
+  if ((!localIssuer && issuer.protocol !== "https:")
+    || profile._issuer_url !== issuer.origin + echoOAuthNamespace._issuer_path
     || profile._resource_url !== issuer.origin + path
     || (profile._client_id !== chatGPTClient && !(localIssuer && local(client)))
     || client.username || client.password || client.search || client.hash
@@ -305,13 +308,15 @@ export async function createEcho({ configPath, router, workFolder }) {
   }
 
   return {
-    path,
+    configureOAuth(web) {
+      web.protectOAuthMCP(path, echoOAuthNamespace);
+    },
     module,
     routes(app, web) {
       // XNode loads modules after route composition. Core preserves the first XAuth registration.
       authLoading = _x.loadModuleAsync(auth);
       void authLoading.catch(() => {});
-      // Point XNode's existing OAuth routes at this resource while keeping its generic MCP route disabled.
+      // Point XNode's namespaced OAuth routes at this resource while keeping its generic MCP route disabled.
       const existing = Settings.get("mcp");
       if (existing.enabled || existing.path !== "/mcp") {
         throw new Error("Echo requires XNode's default, disabled /mcp route");

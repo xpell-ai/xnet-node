@@ -21,8 +21,10 @@ node --test server/test/echo-mcp.test.mjs
 
 The test starts disposable XNode, Router and client metadata listeners.
 It signs in with a synthetic account, consents using the XAuth browser form
-and exchanges the authorization code using PKCE. It verifies exact grant
-binding, cancellation, replay and revocation, and executes an authenticated
+and exchanges the authorization code using PKCE. It verifies namespaced
+discovery and form actions, the isolated cookie, strict route methods, a
+failed PKCE challenge, grant refresh, cancellation, replay and revocation.
+It executes an authenticated
 Echo and Agent A round trip through the real MCP listener and CLI. Both
 processing receipts survive restart. The native Admin Console receives
 metadata only.
@@ -38,7 +40,7 @@ and the approved XNet issuer.
 
 ```sh
 demo_dir="$(mktemp -d)"
-node server/test/agents/echo-fixture.mjs "$demo_dir" "$XNET_ECHO_ISSUER" "$XNET_ECHO_CLIENT"
+node server/test/agents/echo-fixture.mjs "$demo_dir" "$XNET_ECHO_ORIGIN" "$XNET_ECHO_CLIENT"
 export XAUTH_JWT_SECRET="$(openssl rand -hex 32)"
 export XNET_ECHO_OPERATOR_TOKEN="$(openssl rand -hex 32)"
 PORT=3040 XNET_ROUTER_PORT=3041 XNET_WORK_FOLDER="$demo_dir" \
@@ -94,65 +96,80 @@ inbox claim, read the reply and confirm processing before the XNet lease
 expires. XNet owns the mailbox retry and durable ACK. The active claimed
 message remains in memory for the Router session.
 
-## Private ChatGPT connection
+## Same-host routing
 
-Use the approved XNet Development hostname and point only its scoped HTTPS
-policy at the isolated XNet instance. The existing Pulse host already owns
-its XAuth discovery paths, browser session cookie and `/oauth/*` endpoints.
-A second MCP path alone leaves those OAuth routes shared. Keep the existing
-Pulse binding in place and obtain the owner-approved XNet hostname and
-workspace before enabling ingress. ngrok Free provides one assigned
-development domain per account. [ngrok plan limits](https://ngrok.com/docs/pricing-limits)
+Pulse retains its root issuer, existing OAuth routes, cookie, MCP path and
+webhooks. XNet uses the same public hostname and its own issuer
+`https://HOST/xnet`. Set `_issuer_url` to that exact value and
+`_resource_url` to `https://HOST/xnet-mcp`. XNet's `xnet_oauth_session`
+cookie is host-only and scoped to `/xnet/oauth`. Existing root-issuer Echo
+test profiles need the new issuer value and a fresh OAuth grant.
+[RFC 8414 discovery](https://www.rfc-editor.org/rfc/rfc8414.html#section-3.1)
 
-1. Use a dedicated Echo Router grant and browser login. Configure
-   `_user_id`, `_account_id`, `_login_email`, `_login_password_hash`,
-   `_principal_id` and `_router_token` in the private Echo profile.
-   Set `_issuer_url` to the approved HTTPS origin and `_resource_url` to
-   that origin with `/xnet-mcp`. Set `_client_id` to
-   `https://chatgpt.com/oauth/client.json`. The redirect is
-   `https://chatgpt.com/connector_platform_oauth_redirect`. XAuth
-   advertises CIMD, public-client exchange and S256. Keep the generic
-   `/mcp` registry disabled. [OAuth guide](https://developers.openai.com/plugins/build/auth)
-   · [ChatGPT client metadata](https://chatgpt.com/oauth/client.json)
-2. Reuse the proven ngrok policy pattern and the native XNode admission
-   guard. Render the [deny-by-default template](echo-ngrok-policy.yml) for the
-   approved XNet host. Use
-   exact raw paths and methods. Admit canonical ngrok forwarded host
-   and protocol, rejecting ambiguous or conflicting forwarded headers.
-   Disable agent inspection, cloud Full Capture and exports before
-   forwarding any OAuth requests. Avoid request header rewrites and paid
-   ngrok rate-limit actions. [ngrok request variables](https://ngrok.com/docs/gateway/traffic-policy/variables/req)
-   · [ngrok capture settings](https://ngrok.com/docs/obs/traffic-inspection/http-requests)
+The [ngrok rule pair](echo-ngrok-policy.yml) routes only the exact XNet
+paths below. Invalid requests for XNet reserved paths are denied.
+Requests for Pulse continue through the existing rules in their original
+order. Keep Viewer, Admin Console, Wormholes, Router, generic MCP and the
+local Action fallback outside XNet ingress.
 
-   | Method | Exact path | Edge requirements |
-   | --- | --- | --- |
-   | GET | `/.well-known/oauth-authorization-server`, `/.well-known/oauth-protected-resource/xnet-mcp` | Canonical HTTPS origin and empty query. |
-   | GET | `/oauth/authorize` | Exact pinned client, redirect and resource; single `response_type=code`, S256, PKCE challenge, state and allowed scope set. Match raw pair count and parsed names, with eight fields or the same fields plus one `ui_locales=en-US`. |
-   | POST | `/oauth/login`, `/oauth/authorize/consent` | Canonical browser Origin, form content type and empty query. |
-   | POST | `/oauth/token`, `/oauth/revoke` | Form content type and empty query. XAuth handles exchanges, refresh and revocation. |
-   | POST | `/xnet-mcp` | JSON body, empty query, canonical or ChatGPT Origin when present. XAuth verifies the bearer and the exact resource. |
+| Method | Exact path | Edge requirements |
+| --- | --- | --- |
+| GET | `/.well-known/oauth-authorization-server/xnet`, `/.well-known/oauth-protected-resource/xnet-mcp` | Canonical HTTPS host and empty query. |
+| GET | `/xnet/oauth/authorize` | Exact client, redirect and resource, one code response type, S256, challenge, state and scope. Eight fields or the same fields plus one `ui_locales=en-US`. |
+| POST | `/xnet/oauth/login`, `/xnet/oauth/authorize/consent` | Canonical browser Origin, form content type and empty query. |
+| POST | `/xnet/oauth/token`, `/xnet/oauth/revoke` | Form content type and empty query. |
+| POST | `/xnet-mcp` | JSON body, empty query, canonical or ChatGPT Origin when present. XAuth verifies the exact resource. |
 
-   Preflight with inert requests over HTTP/1.1 and HTTP/2. Test the canonical
-   eight- and nine-field authorization forms, discovery and unauthenticated
-   challenge. Verify rejection of duplicate keys, wrong client, redirect,
-   scope, resource, Origin and forwarded headers. Verify that Viewer,
-   Admin Console, Wormholes, Router, webhooks, generic MCP and local
-   Action operator paths are excluded from XNet ingress. Stop the XNet
-   forwarding rule first if any live check fails.
-3. In the owner-approved ChatGPT workspace, choose **Add custom MCP server**
-   and name it **XNet Development**. Use the approved HTTPS resource and
-   OAuth with CIMD. The owner verifies the assigned client and redirect
-   before signing in as Echo and consenting to `xpell:read xpell:write`.
-   Keep the connection private. The model catalog contains six Echo tools.
-   The two decision tools are app-only.
-   [Private ChatGPT connection instructions](https://developers.openai.com/plugins/deploy/connect-chatgpt)
-4. In a new chat, ask Echo to propose a message and cancel it on the card.
-   Verify the Admin Console has no corresponding message. Propose a
-   separate message and confirm it. Run Agent A in reply mode, then use
-   the inline cards to claim the reply and acknowledge processing. Verify
-   both processed message IDs and receipt IDs in the native Admin Console.
+## Activation after owner approval
 
-The XNet ingress and live ChatGPT connection require owner approval. The
-local tests use a real XAuth OAuth exchange with a synthetic identity.
-Live ngrok policy acceptance and ChatGPT sign-in, dispatch and button
-confirmation are pending.
+1. Confirm the existing public endpoint, an available online endpoint
+   slot, acceptance of `forward-internal` on the account and the private
+   ChatGPT workspace. Confirm that agent inspection, cloud Full Capture
+   and exports will be disabled for XNet OAuth traffic. Save the exact
+   running public policy and its original application procedure for
+   rollback. If applying the policy requires an agent rebind, include that
+   interruption in the owner's approval. Pulse itself stays running.
+   [ngrok plan limits](https://ngrok.com/docs/pricing-limits) ·
+   [Traffic Inspector](https://ngrok.com/docs/obs/traffic-inspection/http-requests)
+2. Start the qualified XNet build with the private Echo profile and a
+   dedicated work folder on `127.0.0.1:3040` and Router on
+   `127.0.0.1:3041`. Use a dedicated Echo Router grant and XAuth login.
+   Configure `_user_id`, `_account_id`, `_login_email`,
+   `_login_password_hash`, `_principal_id` and `_router_token` privately.
+   Set `_client_id` to `https://chatgpt.com/oauth/client.json` and verify
+   the assigned redirect `https://chatgpt.com/connector_platform_oauth_redirect`
+   before sign-in. Keep the generic `/mcp` registry disabled.
+   [ChatGPT OAuth requirements](https://developers.openai.com/plugins/build/auth)
+3. Bind an internal-only XNet endpoint to the existing ngrok account.
+
+   ```sh
+   ngrok http http://127.0.0.1:3040 --url https://xnet-development.internal \
+     --binding internal --inspect=false
+   ```
+
+   Replace `xnet.example.invalid` in the rule pair with the existing public
+   hostname. Prepend the two rules to the existing policy. Preserve every
+   current Pulse and webhook rule and verify the combined config locally
+   before applying it through the approved procedure. The forwarding
+   action halts on upstream error so an XNet request cannot fail over to
+   Pulse. [ngrok internal endpoints](https://ngrok.com/docs/gateway/endpoints/internal-endpoints) ·
+   [Forward Internal](https://ngrok.com/docs/gateway/traffic-policy/actions/forward-internal)
+4. Before entering credentials, verify separately over HTTP/1.1 and HTTP/2
+   that XNet discovery and the unauthenticated challenge use the shared
+   hostname and that eight- and nine-field authorize requests reach the
+   XNet sign-in form. Verify rejection of alternate methods, paths, clients,
+   redirects, resources, Origins and forwarded headers. Verify that Pulse
+   root discovery and existing protected routes still resolve to Pulse.
+   If any check fails, restore the exact previous public policy and confirm
+   Pulse routing before stopping the XNet internal endpoint.
+5. In the approved ChatGPT workspace, the owner adds **XNet Development**
+   at `https://HOST/xnet-mcp` using OAuth with CIMD, verifies the assigned
+   client and redirect, signs in as Echo and consents to `xpell:read` and
+   `xpell:write`. Confirm that the model catalog lists six Echo tools and
+   the two decision handlers are app-only. Cancel a test proposal, then
+   confirm a separate send. Run Agent A in reply mode, claim and acknowledge
+   the response, and check both processed rows and receipts in the native
+   Admin Console. [Private ChatGPT connection](https://developers.openai.com/plugins/deploy/connect-chatgpt)
+
+Cloud admission and live ChatGPT behavior still require owner-approved
+activation and qualification.

@@ -55,7 +55,12 @@ The application resolves Xpell packages through workspace links.
 · [XNode OAuth source pin](https://github.com/xpell-ai/xnode/tree/ab95713734f3dddb751e6a9251006d128dc1682d)
 
 The opt-in [Echo MCP plugin](echo-mcp.md) uses the pinned XNode admission
-guard and active OAuth grant check.
+guard and active OAuth grant check. Setup applies the
+[XNode OAuth namespace patch](../server/patches/xnode-oauth-namespace.patch)
+only to the local XNet workspace build. It adds opt-in route and cookie
+namespacing to the existing web layer with no package manifest changes.
+The source marker includes the patch SHA-256. If setup reports a marker
+mismatch, move the indicated generated package aside and rerun setup.
 
 | Entry point | Resolved runtime dependencies |
 | --- | --- |

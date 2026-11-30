@@ -7,6 +7,7 @@ import {
 
 export const chatGPTClient = "https://chatgpt.com/oauth/client.json";
 export const chatGPTRedirect = "https://chatgpt.com/connector_platform_oauth_redirect";
+export const echoOAuthNamespace = Object.freeze({ _issuer_path: "/xnet", _session_cookie: "xnet_oauth_session" });
 export const writeScope = "xpell:write";
 
 export function echoIdentity(actor, profile) {

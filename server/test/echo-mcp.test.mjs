@@ -43,10 +43,11 @@ test("Echo XMCP isolates identity and prepares owner Actions for the durable CLI
   const workFolder = await mkdtemp(join(tmpdir(), "xnet-echo-"));
   let router;
   try {
-    const testIssuer = await openClientMetadata(t);
-    const testClient = testIssuer + "/client.json";
+    const testOrigin = await openClientMetadata(t);
+    const testClient = testOrigin + "/client.json";
     const password = randomBytes(32).toString("hex");
-    const { profile, profilePath, routerPath } = await writeEchoFixture(workFolder, testIssuer, testClient, password);
+    const { profile, profilePath, routerPath } = await writeEchoFixture(workFolder, testOrigin, testClient, password);
+    const testIssuer = profile._issuer_url;
     const jwtSecret = randomBytes(32).toString("hex");
     const operatorToken = randomBytes(32).toString("hex");
     const env = {
@@ -63,50 +64,106 @@ test("Echo XMCP isolates identity and prepares owner Actions for the durable CLI
     }
     router = await startRouter(t, workFolder, env);
     const admin = await openAdmin(t, router.viewerOrigin);
-    const forwarded = { "X-Forwarded-Host": new URL(testIssuer).host, "X-Forwarded-Proto": "http" };
-    async function getGrant(scope, wrongPassword = false) {
+    const forwarded = { "X-Forwarded-Host": new URL(testOrigin).host, "X-Forwarded-Proto": "http" };
+    const browserHeaders = { ...forwarded, Origin: testOrigin };
+    const oauthPath = "/xnet/oauth";
+    const metadataPath = "/.well-known/oauth-authorization-server/xnet";
+    const publicPaths = [
+      ["GET", metadataPath],
+      ["GET", "/.well-known/oauth-protected-resource/xnet-mcp"],
+      ["GET", oauthPath + "/authorize"],
+      ["POST", oauthPath + "/login"],
+      ["POST", oauthPath + "/authorize/consent"],
+      ["POST", oauthPath + "/token"],
+      ["POST", oauthPath + "/revoke"],
+      ["POST", "/xnet-mcp"],
+    ];
+    for (const [method, requestPath] of publicPaths) {
+      const wrongMethod = method === "GET" ? "POST" : "GET";
+      assert.equal((await fetch(router.viewerOrigin + requestPath, { method: wrongMethod, headers: forwarded })).status, 404);
+      assert.equal((await fetch(router.viewerOrigin + requestPath + "/", { method, headers: forwarded })).status, 404);
+      assert.equal((await fetch(router.viewerOrigin + requestPath.toUpperCase(), { method, headers: forwarded })).status, 404);
+      if ([metadataPath, oauthPath + "/authorize", oauthPath + "/login", oauthPath + "/authorize/consent",
+        oauthPath + "/token", oauthPath + "/revoke"].includes(requestPath)) {
+        assert.equal((await fetch(router.viewerOrigin + requestPath.replace("/xnet", ""), { method, headers: forwarded })).status, 404);
+      }
+    }
+
+    let pulseCookie;
+    async function getGrant(scope, { wrongPassword = false, wrongVerifier = false } = {}) {
       const verifier = randomBytes(32).toString("base64url");
-      const redirect = testIssuer + "/callback";
+      const redirect = testOrigin + "/callback";
       const state = randomBytes(16).toString("hex");
       const args = new URLSearchParams({
         response_type: "code", client_id: testClient, redirect_uri: redirect,
         code_challenge: createHash("sha256").update(verifier).digest("base64url"),
         code_challenge_method: "S256", resource: profile._resource_url, scope, state,
       });
-      const authorize = await fetch(`${router.viewerOrigin}/oauth/authorize?${args}`, { headers: forwarded });
+      const authorize = await fetch(`${router.viewerOrigin}${oauthPath}/authorize?${args}`, {
+        headers: { ...forwarded, ...(pulseCookie && { Cookie: pulseCookie }) },
+      });
       assert.equal(authorize.status, 200);
-      const requestId = (await authorize.text()).match(/name="request_id" value="([^"]+)"/)?.[1];
+      const loginPage = await authorize.text();
+      assert.ok(loginPage.includes(`action="${oauthPath}/login"`));
+      const requestId = loginPage.match(/name="request_id" value="([^"]+)"/)?.[1];
       assert.ok(requestId);
-      const login = await fetch(`${router.viewerOrigin}/oauth/login`, {
-        method: "POST", headers: forwarded,
+      const login = (headers) => fetch(`${router.viewerOrigin}${oauthPath}/login`, {
+        method: "POST", headers,
         body: new URLSearchParams({
           request_id: requestId, email: profile._login_email,
           password: wrongPassword ? "synthetic-wrong-password" : password,
         }),
       });
+      if (wrongPassword) assert.equal((await login({ ...forwarded, Origin: testIssuer })).status, 403);
+      const signedIn = await login({ ...browserHeaders, "X-Forwarded-Proto": "https" });
       if (wrongPassword) {
-        assert.equal(login.status, 400);
-        assert.equal(login.headers.get("set-cookie"), null);
+        assert.equal(signedIn.status, 400);
+        assert.equal(signedIn.headers.get("set-cookie"), null);
         return;
       }
-      assert.equal(login.status, 200);
-      assert.match(await login.text(), /synthetic-echo-operator/);
-      const cookie = login.headers.get("set-cookie").split(";")[0];
-      const consent = await fetch(`${router.viewerOrigin}/oauth/authorize/consent`, {
-        method: "POST", headers: { ...forwarded, Cookie: cookie }, redirect: "manual",
+      assert.equal(signedIn.status, 200);
+      const consentPage = await signedIn.text();
+      assert.match(consentPage, /synthetic-echo-operator/);
+      assert.ok(consentPage.includes(`action="${oauthPath}/authorize/consent"`));
+      const [cookie, ...attributes] = signedIn.headers.get("set-cookie").split(";").map((entry) => entry.trim());
+      assert.ok(cookie.startsWith("xnet_oauth_session="));
+      for (const attribute of [`Path=${oauthPath}`, "HttpOnly", "Secure", "SameSite=Lax"]) assert.ok(attributes.includes(attribute));
+      assert.ok(!attributes.some((entry) => entry.startsWith("Domain=")));
+      // Even an otherwise valid session token under Pulse's cookie name is ignored.
+      pulseCookie = cookie.replace("xnet_oauth_session=", "xauth_session=");
+      const submitConsent = (headers) => fetch(`${router.viewerOrigin}${oauthPath}/authorize/consent`, {
+        method: "POST", headers, redirect: "manual",
         body: new URLSearchParams({ request_id: requestId, action: "authorize" }),
       });
+      assert.equal((await submitConsent({ ...forwarded, Origin: testIssuer, Cookie: cookie })).status, 403);
+      const rootCookieOnly = await submitConsent({ ...browserHeaders, Cookie: pulseCookie });
+      assert.equal(rootCookieOnly.status, 200);
+      assert.ok((await rootCookieOnly.text()).includes(`action="${oauthPath}/login"`));
+      if (wrongVerifier) {
+        const invalidCookie = await submitConsent({ ...browserHeaders, Cookie: `${pulseCookie}; ${cookie}invalid` });
+        assert.equal(invalidCookie.status, 200);
+        assert.match(invalidCookie.headers.get("set-cookie"), /^xnet_oauth_session=; Path=\/xnet\/oauth;/);
+      }
+      const consent = await submitConsent({ ...browserHeaders, Cookie: `${pulseCookie}; ${cookie}` });
       assert.equal(consent.status, 302);
       const location = new URL(consent.headers.get("location"));
       assert.equal(location.searchParams.get("state"), state);
       assert.equal(location.searchParams.get("iss"), testIssuer);
-      const tokens = await fetch(`${router.viewerOrigin}/oauth/token`, {
+      const exchange = (codeVerifier) => fetch(`${router.viewerOrigin}${oauthPath}/token`, {
         method: "POST", headers: forwarded,
         body: new URLSearchParams({
           grant_type: "authorization_code", code: location.searchParams.get("code"),
-          client_id: testClient, redirect_uri: redirect, resource: profile._resource_url, code_verifier: verifier,
+          client_id: testClient, redirect_uri: redirect, resource: profile._resource_url, code_verifier: codeVerifier,
         }),
       });
+      if (wrongVerifier) {
+        const rejected = await exchange("A".repeat(43));
+        assert.equal(rejected.status, 400);
+        assert.match((await rejected.json()).error_description, /PKCE verification failed/);
+        assert.equal((await exchange(verifier)).status, 400);
+        return;
+      }
+      const tokens = await exchange(verifier);
       assert.equal(tokens.status, 200);
       const result = await tokens.json();
       const verified = verify_jwt(result.access_token, { _secret: jwtSecret, _issuer: testIssuer });
@@ -116,7 +173,8 @@ test("Echo XMCP isolates identity and prepares owner Actions for the durable CLI
       assert.ok(verified.grant_id && verified.family_id);
       return result;
     }
-    await getGrant("xpell:read xpell:write", true);
+    await getGrant("xpell:read xpell:write", { wrongPassword: true });
+    await getGrant("xpell:read xpell:write", { wrongVerifier: true });
     const live = await getGrant("xpell:read xpell:write");
     const token = live.access_token;
     let rpcId = 0;
@@ -166,8 +224,11 @@ test("Echo XMCP isolates identity and prepares owner Actions for the durable CLI
     const metadata = await fetch(`${router.viewerOrigin}/.well-known/oauth-protected-resource/xnet-mcp`).then((r) => r.json());
     assert.equal(metadata.resource, profile._resource_url);
     assert.deepEqual(metadata.authorization_servers, [testIssuer]);
-    const issuerMetadata = await fetch(`${router.viewerOrigin}/.well-known/oauth-authorization-server`).then((r) => r.json());
+    const issuerMetadata = await fetch(router.viewerOrigin + metadataPath).then((r) => r.json());
     assert.equal(issuerMetadata.issuer, testIssuer);
+    assert.equal(issuerMetadata.authorization_endpoint, testOrigin + oauthPath + "/authorize");
+    assert.equal(issuerMetadata.token_endpoint, testOrigin + oauthPath + "/token");
+    assert.equal(issuerMetadata.revocation_endpoint, testOrigin + oauthPath + "/revoke");
     assert.equal(issuerMetadata.client_id_metadata_document_supported, true);
     assert.deepEqual(issuerMetadata.code_challenge_methods_supported, ["S256"]);
     const unauthenticated = await rpc("tools/list", {}, "");
@@ -210,9 +271,20 @@ test("Echo XMCP isolates identity and prepares owner Actions for the durable CLI
     assert.equal((await call("echo_cancel_action", { action_id: cancelled.action_id })).status, "cancelled");
     assert.equal((await callResult("echo_confirm_action", { action_id: cancelled.action_id })).isError, true);
     const revoked = await call("echo_send", { recipient: "agent-a", text: "Revoked proposal" }, other.access_token);
-    assert.equal((await fetch(`${router.viewerOrigin}/oauth/revoke`, {
+    const refresh = await fetch(`${router.viewerOrigin}${oauthPath}/token`, {
       method: "POST", headers: forwarded, body: new URLSearchParams({
-        token: other.refresh_token, client_id: testClient, resource: profile._resource_url,
+        grant_type: "refresh_token", refresh_token: other.refresh_token,
+        client_id: testClient, resource: profile._resource_url,
+      }),
+    });
+    assert.equal(refresh.status, 200);
+    const renewed = await refresh.json();
+    const renewedClaims = verify_jwt(renewed.access_token, { _secret: jwtSecret, _issuer: testIssuer });
+    assert.equal(renewedClaims.resource, profile._resource_url);
+    assert.equal(renewedClaims._clearance_level, 0);
+    assert.equal((await fetch(`${router.viewerOrigin}${oauthPath}/revoke`, {
+      method: "POST", headers: forwarded, body: new URLSearchParams({
+        token: renewed.refresh_token, client_id: testClient, resource: profile._resource_url,
       }),
     })).status, 200);
     assert.equal((await callResult("echo_confirm_action", { action_id: revoked.action_id }, other.access_token)).isError, true);
