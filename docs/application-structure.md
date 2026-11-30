@@ -93,3 +93,31 @@ Redistribution carries the applicable dependency licenses and notices.
   ServerXVM home view and observed successful correlated replies for
   `get-app`, `get-view`, `subscribe` and `ping`. It also verified the Studio
   denial and the final visible pong status.
+
+## XNet Router implementation gate
+
+The inspected `@xpell/xnet` 0.2.0 revision has no license file or package
+license declaration. The rights holder needs to record an MIT-compatible
+grant in the owning repository and identify the exact revision XNet Node can
+consume before integration starts. [XNet source revision](https://github.com/xpell-ai/xnet/tree/86f0c7a8186506e78250ad159ada833268324f2d) · [Implementation task](https://github.com/xpell-ai/xnet-node/issues/3)
+
+The package exposes `SQLiteXNetStore` and `createXNetWormholesHost()` through
+`@xpell/xnet/server` and `createXNetClient()` through `@xpell/xnet/client`.
+Its Core and Node peer ranges include the current local Xpell 2.0.9 versions,
+and its direct SQLite dependency matches the existing `better-sqlite3` 12.11.1
+pin. These are manifest checks. Verify the installed graph and exports after
+selecting the licensed revision. [XNet package contract](https://github.com/xpell-ai/xnet/blob/86f0c7a8186506e78250ad159ada833268324f2d/README.md)
+
+The plugin can own a dedicated mailbox and trusted provisioning for two
+synthetic agents. Full XNode can load the XNet module using the host's public
+`nodeOptions()`. XNet's host owns `/wh/v2` on its WebSocket listener and
+rejects servers with an existing upgrade listener. The Viewer already uses
+`/wh/v2`, so the proposed local integration uses a second loopback listener
+in the same process for authenticated agent traffic. [XNet host contract](https://github.com/xpell-ai/xnet/blob/86f0c7a8186506e78250ad159ada833268324f2d/src/server/XNetWormholesHost.ts)
+
+The first exchange should use an exact route within one tenant. The sender
+submits `xnet.submit` over authenticated Wormholes v2. The receiver uses the
+public endpoint client to process the envelope, commit a durable target
+receipt and send the processing ACK. The sender verifies `processed` and a
+matching receipt ID via `xnet.get-message-status`. This remains an acceptance
+test for the integration.
