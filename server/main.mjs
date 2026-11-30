@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { XNode, createWormholesWSServer, whForbidden } from "@xpell/node";
 
 import app from "../plugins/bootstrap/xvm/xnet-node/app.json" with { type: "json" };
+import { createRouter } from "../plugins/router/server/router.mjs";
 
 const host = "127.0.0.1";
 const port = Number(process.env.PORT ?? 3030);
@@ -39,7 +40,32 @@ function authorizeRequest(command) {
 }
 
 const node = new XNode();
+const router = process.env.XNET_ROUTER_CONFIG ? await createRouter({
+  configPath: resolve(process.env.XNET_ROUTER_CONFIG),
+  port: Number(process.env.XNET_ROUTER_PORT ?? 3031),
+  workFolder,
+}) : undefined;
 let gateway;
+
+async function closeViewerGateway() {
+  if (!gateway) return;
+  for (const client of gateway.clients) client.terminate();
+  await new Promise((done) => gateway.close(done));
+}
+
+async function stop() {
+  const results = await Promise.allSettled([closeViewerGateway(), router?.stop()]);
+  try {
+    await node.stop();
+    for (const result of results) {
+      if (result.status === "rejected") throw result.reason;
+    }
+  } catch (error) {
+    console.error(error);
+    process.exitCode = 1;
+  }
+}
+
 try {
   await node.start({
     _work_folder: workFolder,
@@ -48,6 +74,7 @@ try {
     _port: port,
     _web_settings: { "enable-ssl": false, "enable-wormhole": false },
     _xdb: { _type: "fs" },
+    _modules: router?.modules,
   });
 
   const server = node._web_server._web_server;
@@ -64,22 +91,21 @@ try {
     _authorize_req: authorizeRequest,
     _max_payload_bytes: 1024 * 1024,
   });
+  if (router) {
+    const url = await router.start();
+    console.log(`[xnet-node] Router ready at ${url}`);
+  }
   console.log(`[xnet-node] Local Wormholes allowlist active without login. Viewer ready at http://${host}:${address.port}/index.html`);
 } catch (error) {
-  await node.stop();
+  await stop();
   throw error;
 }
 
-async function stop() {
-  try {
-    for (const client of gateway.clients) client.terminate();
-    await new Promise((done) => gateway.close(done));
-    await node.stop();
-  } catch (error) {
-    console.error(error);
-    process.exitCode = 1;
-  }
+function onSignal() {
+  process.off("SIGINT", onSignal);
+  process.off("SIGTERM", onSignal);
+  void stop();
 }
 
-process.once("SIGINT", stop);
-process.once("SIGTERM", stop);
+process.once("SIGINT", onSignal);
+process.once("SIGTERM", onSignal);

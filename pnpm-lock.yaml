@@ -9,7 +9,11 @@ overrides:
 
 importers:
 
-  .: {}
+  .:
+    dependencies:
+      '@xpell/xnet':
+        specifier: workspace:0.2.0
+        version: link:.xpell-local/xnet
 
   .xpell-local/core:
     devDependencies:
@@ -197,6 +201,28 @@ importers:
         specifier: ^7.0.2
         version: 7.0.2
 
+  .xpell-local/xnet:
+    dependencies:
+      better-sqlite3:
+        specifier: 12.11.1
+        version: 12.11.1
+    devDependencies:
+      '@types/better-sqlite3':
+        specifier: 7.6.13
+        version: 7.6.13
+      '@types/node':
+        specifier: ^22.0.0
+        version: 22.20.7
+      '@xpell/core':
+        specifier: workspace:*
+        version: link:../core
+      '@xpell/node':
+        specifier: workspace:*
+        version: link:../node
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+
   client:
     dependencies:
       '@xpell/core':
@@ -218,6 +244,10 @@ importers:
       '@xpell/node':
         specifier: workspace:2.0.9
         version: link:../.xpell-local/node
+    devDependencies:
+      better-sqlite3:
+        specifier: 12.11.1
+        version: 12.11.1
 
 packages:
 
