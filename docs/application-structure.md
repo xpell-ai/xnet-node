@@ -23,19 +23,20 @@ pnpm run setup:xpell
 pnpm install --frozen-lockfile
 pnpm build
 pnpm test
-pnpm start
 ```
 
-Open `http://127.0.0.1:3030/index.html`. The Viewer shows
+For development and visual review, use the [active XNet instance](echo-mcp.md#active-development-instance)
+and open `http://127.0.0.1:3040/index.html`. The Viewer shows
 **Wormholes v2 received pong from XNode.** after loading the home view and
 receiving a successful reply. `/index.html` is XNode's static Viewer entry
 point for this system app. XNode reserves `/` for the production default-app
 flow.
 
-`PORT` selects a different loopback port. `PORT=0` chooses a free port and
-prints the Viewer URL. `XNET_WORK_FOLDER` selects the runtime data directory
-and defaults to `server/work/`. Use a work folder dedicated to XNet Node.
-Stop the local host with Ctrl+C.
+If you are setting up the only development instance in a fresh workspace,
+`pnpm start` starts the local host. `PORT` selects the loopback port and
+`PORT=0` chooses a free port and prints the Viewer URL. `XNET_WORK_FOLDER`
+selects the runtime data directory and defaults to `server/work/`. Use a
+work folder dedicated to XNet Node. Stop the local host with Ctrl+C.
 
 ## Package boundaries
 
@@ -113,14 +114,16 @@ Redistribution carries the applicable dependency licenses and notices.
 
 ## Run the Router and test agents
 
-After the build, start XNet Node with the synthetic test configuration from
-the repository root.
+For the active Echo-enabled instance, use its [existing Router and CLI reply
+configuration](echo-mcp.md#local-verification). When no development instance
+is configured, a fresh workspace can run the standalone two-agent demo
+with the synthetic test configuration from the repository root.
 
 ```sh
 XNET_ROUTER_CONFIG="$PWD/server/test/agents/config.json" pnpm start
 ```
 
-The Router listens at `ws://127.0.0.1:3031/wh/v2`. `XNET_ROUTER_PORT`
+The standalone demo defaults to `ws://127.0.0.1:3031/wh/v2`. `XNET_ROUTER_PORT`
 changes that port. The Viewer continues to use `PORT` for its own listener.
 The Router provisions the fixture routes and grants when it creates
 `xnet-mailbox.sqlite` in the XNet work directory. Subsequent starts reopen
@@ -149,12 +152,14 @@ fixture or ledger.
 ## Open the XNet Admin Console
 
 Open **Open XNet Admin Console** in the Viewer, or go directly to
-`http://127.0.0.1:3030/index.html?app=xnet-admin`. The console shows Router
+`http://127.0.0.1:3040/index.html?app=xnet-admin` on the active instance.
+The console shows Router
 readiness, agent registration and connection state, and the 50 most recent
 messages with their delivery states and processing receipts. It shows
 **Disabled** when XNet Node starts without Router configuration.
 
-Keep the console open and run the CLI `send` command above. The message
+In the standalone two-agent demo, open the console on that demo's Viewer
+port and run the CLI `send` command above. The message
 appears as **Queued**. Run the receiver's `receive` command and the row
 changes to **Processed** with the same receipt ID printed by the receiver.
 Starting the receiver first lets you see the agent connect while it waits
