@@ -13,7 +13,7 @@ test("full XNode serves the Viewer and applies the Wormholes v2 allowlist", { ti
   const workFolder = await mkdtemp(join(tmpdir(), "xnet-node-"));
   const entrypoint = fileURLToPath(new URL("../main.mjs", import.meta.url));
   const child = spawn(process.execPath, [entrypoint], {
-    env: { ...process.env, PORT: "0", XNET_WORK_FOLDER: workFolder, XNET_ROUTER_CONFIG: "" },
+    env: { ...process.env, PORT: "0", XNET_WORK_FOLDER: workFolder, XNET_ROUTER_CONFIG: "", XNET_ECHO_CONFIG: "" },
     stdio: ["ignore", "pipe", "inherit"],
   });
   const exited = once(child, "exit");
@@ -36,6 +36,14 @@ test("full XNode serves the Viewer and applies the Wormholes v2 allowlist", { ti
   const response = await fetch(viewerUrl, { signal: AbortSignal.timeout(5000) });
   assert.equal(response.status, 200);
   assert.match(await response.text(), /<title>XNet Node<\/title>/);
+
+  const origin = new URL(viewerUrl).origin;
+  const rootOAuth = await fetch(origin + "/.well-known/oauth-authorization-server");
+  assert.equal(rootOAuth.status, 200);
+  const metadata = await rootOAuth.json();
+  assert.equal(metadata.issuer, origin);
+  assert.equal(metadata.authorization_endpoint, origin + "/oauth/authorize");
+  assert.equal(metadata.token_endpoint, origin + "/oauth/token");
 
   const websocketUrl = new URL("/wh/v2", viewerUrl);
   websocketUrl.protocol = "ws:";

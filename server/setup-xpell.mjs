@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,7 +13,9 @@ for (const source of sources) {
   const name = source.name.slice("@xpell/".length);
   const destination = join(localRoot, name);
   const marker = join(destination, ".xnet-source.json");
-  const record = `${JSON.stringify(source, null, 2)}\n`;
+  const patch = source.patch && fileURLToPath(new URL(source.patch, import.meta.url));
+  const patchHash = patch && createHash("sha256").update(readFileSync(patch)).digest("hex");
+  const record = `${JSON.stringify({ ...source, ...(patchHash && { patch_sha256: patchHash }) }, null, 2)}\n`;
   if (existsSync(destination)) {
     if (!existsSync(marker) || readFileSync(marker, "utf8") !== record) {
       throw new Error(`Move the existing ${destination} aside before changing its source pin.`);
@@ -34,6 +37,9 @@ for (const source of sources) {
     if (commit !== source.commit) throw new Error(`Unexpected commit for ${source.name}: ${commit}`);
     execFileSync("git", [...git, "archive", "--output", archive, commit]);
     execFileSync("tar", ["-xf", archive, "-C", tree]);
+    if (patch) {
+      execFileSync("git", [...git, "--work-tree", tree, "apply", "--unidiff-zero", patch], { cwd: tree });
+    }
 
     const manifestPath = join(tree, "package.json");
     const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));

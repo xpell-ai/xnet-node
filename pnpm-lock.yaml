@@ -11,6 +11,9 @@ importers:
 
   .:
     dependencies:
+      '@xpell/mcp':
+        specifier: workspace:2.0.9
+        version: link:.xpell-local/mcp
       '@xpell/node':
         specifier: workspace:2.0.9
         version: link:.xpell-local/node
@@ -23,6 +26,9 @@ importers:
       better-sqlite3:
         specifier: 12.11.1
         version: 12.11.1
+      zod:
+        specifier: 4.4.3
+        version: 4.4.3
 
   .xpell-local/core:
     devDependencies:

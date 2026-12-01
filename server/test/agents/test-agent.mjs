@@ -14,6 +14,7 @@ const fixture = new URL("./config.json", import.meta.url);
 
 function usage(name) {
   console.log(`Usage: ${name}.mjs connect | send <message-key> <text> | receive | status <message-id>`);
+  if (name === "agent-a") console.log("Agent A also supports receive-reply with the Echo fixture.");
 }
 
 function targetReceiptId(binding) {
@@ -22,7 +23,7 @@ function targetReceiptId(binding) {
   return `${digest.slice(0, 8)}-${digest.slice(8, 12)}-8${digest.slice(13, 16)}-8${digest.slice(17, 20)}-${digest.slice(20, 32)}`;
 }
 
-async function receive({ name, address, token, url, getStatus, log }) {
+async function receive({ name, address, token, url, getStatus, log, reply }) {
   const defaultLedger = fileURLToPath(new URL(`../../work/${name}.sqlite`, import.meta.url));
   const ledgerPath = resolve(process.env.XNET_AGENT_LEDGER ?? defaultLedger);
   await mkdir(dirname(ledgerPath), { recursive: true });
@@ -49,7 +50,11 @@ async function receive({ name, address, token, url, getStatus, log }) {
       _connect_timeout_ms: 2000,
       _execute: ({ _params: { envelope } }) => {
         const text = envelope._payload._data?.text;
-        if (typeof text !== "string") return new XResponseOK({ _outcome: "permanent_failure" }).toXData();
+        const source = envelope._source;
+        if (typeof text !== "string" || (reply && (source._kind !== "endpoint"
+          || source._address._endpoint_id !== reply.endpoint._endpoint_id))) {
+          return new XResponseOK({ _outcome: "permanent_failure" }).toXData();
+        }
         const binding = [envelope._tenant_id, address._endpoint_id, envelope._message_id];
         const result = insert.run(...binding, targetReceiptId(binding), envelope._idempotency_key, Date.now(), text);
         const row = find.get(...binding);
@@ -80,6 +85,7 @@ async function receive({ name, address, token, url, getStatus, log }) {
         if (status._state !== "processed") continue;
         if (status._receipt_id !== receiptId) throw new Error(`Receipt mismatch for ${messageId}`);
         log(`acknowledged ${messageId} receipt ${receiptId}`);
+        if (reply) await reply.send(messageId);
         acknowledged = true;
         awaitingAck.delete(messageId);
       }
@@ -102,7 +108,7 @@ export async function runAgent(name, args) {
   const log = (message) => console.log(`[${name}] ${message}`);
   let transport;
   try {
-    const arity = { connect: 1, send: 3, receive: 1, status: 2 };
+    const arity = { connect: 1, send: 3, receive: 1, status: 2, ...(name === "agent-a" && { "receive-reply": 1 }) };
     if (!Object.hasOwn(arity, command) || arity[command] !== args.length) {
       usage(name);
       throw new Error("Invalid command arguments");
@@ -136,19 +142,36 @@ export async function runAgent(name, args) {
       return status;
     }
 
-    if (command === "send") {
+    async function send(messageKey, text, terms = {}) {
       const result = await request("submit", {
         message_type: messageType,
         idempotency_key: messageKey,
         payload: { _mode: "inline", _content_type: "application/json", _schema_id: messageType, _data: { text } },
+        ...terms,
       });
       assertXNetAcceptance(result);
       log(`accepted ${result._message_id} ${result._stage}${result._duplicate ? " (duplicate)" : ""}`);
+    }
+
+    if (command === "send") {
+      await send(messageKey, text);
     } else if (command === "status") {
       const status = await getStatus(messageKey);
       log(`${status._state} ${status._message_id}${status._receipt_id ? ` receipt ${status._receipt_id}` : ""}`);
-    } else if (command === "receive") {
-      await receive({ name, address, token, url, getStatus, log });
+    } else if (command === "receive" || command === "receive-reply") {
+      let reply;
+      if (command === "receive-reply") {
+        const echo = config._provisioning.endpoints.find((entry) => entry._name === "echo"
+          && entry._address._tenant_id === address._tenant_id)?._address;
+        if (!echo) throw new Error("Agent A reply mode requires the Echo fixture");
+        reply = {
+          endpoint: echo,
+          send: (messageId) => send(`echo-reply:${messageId}`, "Hello Echo, Agent A processed your message.", {
+            destination: echo, causation_id: messageId,
+          }),
+        };
+      }
+      await receive({ name, address, token, url, getStatus, log, reply });
     }
   } catch (error) {
     console.error(`[${name}] ${error?.message ?? error?._code ?? "XNet request failed"}`);

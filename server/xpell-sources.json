@@ -32,8 +32,9 @@
   {
     "name": "@xpell/node",
     "repository": "xpell-ai/xnode",
-    "commit": "f9315e3267ccd1adc7d0a553dd359930f5d22602",
-    "version": "2.0.9"
+    "commit": "ab95713734f3dddb751e6a9251006d128dc1682d",
+    "version": "2.0.9",
+    "patch": "./patches/xnode-oauth-namespace.patch"
   },
   {
     "name": "@xpell/ui",

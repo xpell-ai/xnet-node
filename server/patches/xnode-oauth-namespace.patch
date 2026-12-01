@@ -1,0 +1,158 @@
+diff --git a/src/XServer/OAuthMCPAdmission.ts b/src/XServer/OAuthMCPAdmission.ts
+index 0eeeb4a..e63d9be 100644
+--- a/src/XServer/OAuthMCPAdmission.ts
++++ b/src/XServer/OAuthMCPAdmission.ts
+@@ -46,0 +47,13 @@ function reject(response: Response, status: number, retryAfter?: number): void {
++export function oauthMCPPaths(issuerPath = "") {
++  return {
++    metadata: XAUTH_OAUTH_AUTHORIZATION_SERVER_METADATA_PATH + issuerPath,
++    authorize: issuerPath + XAUTH_OAUTH_AUTHORIZATION_ENDPOINT,
++    login: issuerPath + "/oauth/login",
++    consent: issuerPath + "/oauth/authorize/consent",
++    token: issuerPath + XAUTH_OAUTH_TOKEN_ENDPOINT,
++    revoke: issuerPath + XAUTH_OAUTH_REVOCATION_ENDPOINT,
++  };
++}
++
++const rootOAuthPaths = new Set(Object.values(oauthMCPPaths()));
++
+@@ -48,0 +62 @@ export class OAuthMCPAdmission {
++  readonly paths: ReturnType<typeof oauthMCPPaths>;
+@@ -56 +70 @@ export class OAuthMCPAdmission {
+-  constructor(mcpPath: string) {
++  constructor(mcpPath: string, private readonly issuerPath = "") {
+@@ -59,0 +74 @@ export class OAuthMCPAdmission {
++    this.paths = oauthMCPPaths(issuerPath);
+@@ -66,6 +81,6 @@ export class OAuthMCPAdmission {
+-      [XAUTH_OAUTH_AUTHORIZATION_ENDPOINT, get(this.authorize)],
+-      ["/oauth/login", post(bucket(12, 1))],
+-      ["/oauth/authorize/consent", post(bucket(12, 2))],
+-      [XAUTH_OAUTH_TOKEN_ENDPOINT, grants],
+-      [XAUTH_OAUTH_REVOCATION_ENDPOINT, grants],
+-      [XAUTH_OAUTH_AUTHORIZATION_SERVER_METADATA_PATH, discovery],
++      [this.paths.authorize, get(this.authorize)],
++      [this.paths.login, post(bucket(12, 1))],
++      [this.paths.consent, post(bucket(12, 2))],
++      [this.paths.token, grants],
++      [this.paths.revoke, grants],
++      [this.paths.metadata, discovery],
+@@ -86,0 +102 @@ export class OAuthMCPAdmission {
++    if (this.issuerPath && rootOAuthPaths.has(canonical)) return reject(response, 404);
+@@ -107 +123 @@ export class OAuthMCPAdmission {
+-        (canonical === XAUTH_OAUTH_AUTHORIZATION_ENDPOINT &&
++        (canonical === this.paths.authorize &&
+diff --git a/src/XServer/XWebServer.ts b/src/XServer/XWebServer.ts
+index c87d334..8bdf57f 100644
+--- a/src/XServer/XWebServer.ts
++++ b/src/XServer/XWebServer.ts
+@@ -17 +17 @@ import enforce from "express-sslify";
+-import { OAuthMCPAdmission, OAUTH_MCP_MAX_PENDING } from "./OAuthMCPAdmission.js";
++import { OAuthMCPAdmission, oauthMCPPaths, OAUTH_MCP_MAX_PENDING } from "./OAuthMCPAdmission.js";
+@@ -47,4 +46,0 @@ import {
+-  XAUTH_OAUTH_AUTHORIZATION_ENDPOINT,
+-  XAUTH_OAUTH_AUTHORIZATION_SERVER_METADATA_PATH,
+-  XAUTH_OAUTH_REVOCATION_ENDPOINT,
+-  XAUTH_OAUTH_TOKEN_ENDPOINT,
+@@ -72,0 +69,4 @@ export type XWebRequest = Request;
++export type XWebOAuthMCPNamespace = {
++  _issuer_path: string;
++  _session_cookie: string;
++};
+@@ -87,0 +88 @@ export const XWEB_AUTH_COOKIE_NAME = "xauth_session";
++const DEFAULT_AUTH_COOKIE = { name: XWEB_AUTH_COOKIE_NAME, path: "/" };
+@@ -382,0 +384,5 @@ export class XWebServer {
++  private _oauth_mcp_cookie = DEFAULT_AUTH_COOKIE;
++
++  private get oauthPaths() {
++    return this._oauth_mcp_admission?.paths ?? oauthMCPPaths();
++  }
+@@ -390 +396 @@ export class XWebServer {
+-  protectOAuthMCP(path: string): void {
++  protectOAuthMCP(path: string, namespace?: XWebOAuthMCPNamespace): void {
+@@ -394 +400,9 @@ export class XWebServer {
+-    this._oauth_mcp_admission = new OAuthMCPAdmission(path);
++    if (namespace && (!/^\/[a-z0-9-]+$/.test(namespace._issuer_path)
++      || !/^[a-zA-Z0-9_-]+$/.test(namespace._session_cookie)
++      || namespace._session_cookie === XWEB_AUTH_COOKIE_NAME)) {
++      throw new Error("An OAuth namespace requires a literal issuer path and a distinct session cookie.");
++    }
++    this._oauth_mcp_admission = new OAuthMCPAdmission(path, namespace?._issuer_path);
++    if (namespace) {
++      this._oauth_mcp_cookie = { name: namespace._session_cookie, path: namespace._issuer_path + "/oauth" };
++    }
+@@ -673 +687 @@ export class XWebServer {
+-    this._app.get(XAUTH_OAUTH_AUTHORIZATION_SERVER_METADATA_PATH, (req, res) => {
++    this._app.get(this.oauthPaths.metadata, (req, res) => {
+@@ -687 +701 @@ export class XWebServer {
+-    this._app.get(XAUTH_OAUTH_AUTHORIZATION_ENDPOINT, this.wrapOAuthMCP(async (req, res) => {
++    this._app.get(this.oauthPaths.authorize, this.wrapOAuthMCP(async (req, res) => {
+@@ -714 +728 @@ export class XWebServer {
+-    this._app.post("/oauth/login", this.wrapOAuthMCP(async (req, res) => {
++    this._app.post(this.oauthPaths.login, this.wrapOAuthMCP(async (req, res) => {
+@@ -715,0 +730 @@ export class XWebServer {
++        this.requireOAuthBrowserOrigin(req);
+@@ -734 +749 @@ export class XWebServer {
+-        this.setAuthCookie(res, req, token, this.readAuthSessionExpiry(login_result));
++        this.setAuthCookie(res, req, token, this.readAuthSessionExpiry(login_result), this._oauth_mcp_cookie);
+@@ -745 +760 @@ export class XWebServer {
+-    this._app.post("/oauth/authorize/consent", this.wrapOAuthMCP(async (req, res) => {
++    this._app.post(this.oauthPaths.consent, this.wrapOAuthMCP(async (req, res) => {
+@@ -746,0 +762 @@ export class XWebServer {
++        this.requireOAuthBrowserOrigin(req);
+@@ -782 +798 @@ export class XWebServer {
+-            _route: "/oauth/authorize/consent",
++            _route: this.oauthPaths.consent,
+@@ -797 +813 @@ export class XWebServer {
+-    this._app.post(XAUTH_OAUTH_TOKEN_ENDPOINT, this.wrapOAuthMCP(async (req, res) => {
++    this._app.post(this.oauthPaths.token, this.wrapOAuthMCP(async (req, res) => {
+@@ -815 +831 @@ export class XWebServer {
+-            _route: XAUTH_OAUTH_TOKEN_ENDPOINT,
++            _route: this.oauthPaths.token,
+@@ -829 +845 @@ export class XWebServer {
+-    this._app.post(XAUTH_OAUTH_REVOCATION_ENDPOINT, this.wrapOAuthMCP(async (req, res) => {
++    this._app.post(this.oauthPaths.revoke, this.wrapOAuthMCP(async (req, res) => {
+@@ -843 +859 @@ export class XWebServer {
+-            _route: XAUTH_OAUTH_REVOCATION_ENDPOINT,
++            _route: this.oauthPaths.revoke,
+@@ -881,0 +898,7 @@ export class XWebServer {
++  private requireOAuthBrowserOrigin(req: express.Request) {
++    if (this._oauth_mcp_cookie !== DEFAULT_AUTH_COOKIE
++      && req.headers.origin !== new URL(this.resolveOAuthRouteContext(req)._issuer).origin) {
++      throw new XAuthOAuthError("invalid_request", "Invalid OAuth browser origin.", 403);
++    }
++  }
++
+@@ -887 +910 @@ export class XWebServer {
+-    const session_token = token_override ?? this.readCookie(req, XWEB_AUTH_COOKIE_NAME);
++    const session_token = token_override ?? this.readCookie(req, this._oauth_mcp_cookie.name);
+@@ -908 +931 @@ export class XWebServer {
+-      this.clearAuthCookie(res, req);
++      this.clearAuthCookie(res, req, this._oauth_mcp_cookie);
+@@ -945 +968 @@ export class XWebServer {
+-        "<form class=\"xoauth-form\" method=\"post\" action=\"/oauth/login\">",
++        `<form class="xoauth-form" method="post" action="${this.oauthPaths.login}">`,
+@@ -979 +1002 @@ export class XWebServer {
+-        "<form class=\"xoauth-actions\" method=\"post\" action=\"/oauth/authorize/consent\">",
++        `<form class="xoauth-actions" method="post" action="${this.oauthPaths.consent}">`,
+@@ -1782,0 +1806 @@ export class XWebServer {
++    cookie = DEFAULT_AUTH_COOKIE,
+@@ -1784 +1808 @@ export class XWebServer {
+-    res.cookie(XWEB_AUTH_COOKIE_NAME, token, {
++    res.cookie(cookie.name, token, {
+@@ -1788 +1812 @@ export class XWebServer {
+-      path: "/",
++      path: cookie.path,
+@@ -1795,2 +1819,2 @@ export class XWebServer {
+-  private clearAuthCookie(res: express.Response, req: express.Request) {
+-    res.clearCookie(XWEB_AUTH_COOKIE_NAME, {
++  private clearAuthCookie(res: express.Response, req: express.Request, cookie = DEFAULT_AUTH_COOKIE) {
++    res.clearCookie(cookie.name, {
+@@ -1800 +1824 @@ export class XWebServer {
+-      path: "/",
++      path: cookie.path,
+diff --git a/src/index.ts b/src/index.ts
+index ef666b7..9bf50ff 100644
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -105,0 +106 @@ export {
++  type XWebOAuthMCPNamespace,

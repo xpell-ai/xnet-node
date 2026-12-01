@@ -1,0 +1,67 @@
+# Prepend these two rules to the existing public endpoint policy after approval.
+# Retain every existing Pulse and webhook rule. Replace xnet.example.invalid
+# with the existing public hostname. This file does not define a standalone policy.
+on_http_request:
+  - name: Admit exact XNet OAuth and MCP routes
+    expressions:
+      - >-
+        req.url.scheme == 'https' &&
+        req.url.host == 'xnet.example.invalid' &&
+        req.url.path == req.url.raw_path &&
+        !['forwarded','upgrade','sec-websocket-key','x-http-method',
+          'x-http-method-override','x-method-override'].exists(h, h in req.headers) &&
+        (!('x-forwarded-host' in req.headers) ||
+          req.headers['x-forwarded-host'] == ['xnet.example.invalid']) &&
+        (!('x-forwarded-proto' in req.headers) ||
+          req.headers['x-forwarded-proto'] == ['https']) &&
+        (
+          (req.method == 'GET' && req.url.query == '' &&
+            req.url.path in ['/.well-known/oauth-authorization-server/xnet',
+              '/.well-known/oauth-protected-resource/xnet-mcp']) ||
+          (req.method == 'GET' && req.url.path == '/xnet/oauth/authorize' &&
+            req.url.query.size() <= 4096 &&
+            req.url.query.matches('^([a-z_]+=([A-Za-z0-9._~+/=:-]|%[0-9A-Fa-f]{2})+&){7,8}[a-z_]+=([A-Za-z0-9._~+/=:-]|%[0-9A-Fa-f]{2})+$') &&
+            req.url.query_params.size() == ('ui_locales' in req.url.query_params ? 9 : 8) &&
+            (!('ui_locales' in req.url.query_params) || req.url.query_params['ui_locales'] == ['en-US']) &&
+            ['client_id','redirect_uri','resource','response_type','scope',
+              'code_challenge_method','code_challenge','state']
+              .all(key, key in req.url.query_params && req.url.query_params[key].size() == 1) &&
+            req.url.query_params['client_id'][0] == 'https://chatgpt.com/oauth/client.json' &&
+            req.url.query_params['redirect_uri'][0] == 'https://chatgpt.com/connector_platform_oauth_redirect' &&
+            req.url.query_params['resource'][0] == 'https://xnet.example.invalid/xnet-mcp' &&
+            req.url.query_params['response_type'][0] == 'code' &&
+            req.url.query_params['scope'][0] in ['xpell:read','xpell:write',
+              'xpell:read xpell:write','xpell:write xpell:read'] &&
+            req.url.query_params['code_challenge_method'][0] == 'S256' &&
+            req.url.query_params['code_challenge'][0].matches('^[A-Za-z0-9_-]{43}$') &&
+            req.url.query_params['state'][0].size() > 0 && req.url.query_params['state'][0].size() <= 1024) ||
+          (req.method == 'POST' && req.url.query == '' && 'content-type' in req.headers &&
+            req.headers['content-type'].size() == 1 &&
+            (
+              (req.url.path == '/xnet-mcp' &&
+                req.headers['content-type'][0].matches('(?i)^application/json( *; *charset=utf-8)?$') &&
+                (!('authorization' in req.headers) || req.headers['authorization'].size() == 1) &&
+                (!('origin' in req.headers) || req.headers['origin'] == ['https://chatgpt.com'] ||
+                  req.headers['origin'] == ['https://xnet.example.invalid'])) ||
+              (req.headers['content-type'][0].matches('(?i)^application/x-www-form-urlencoded( *; *charset=utf-8)?$') &&
+                (req.url.path in ['/xnet/oauth/token','/xnet/oauth/revoke'] ||
+                  (req.url.path in ['/xnet/oauth/login','/xnet/oauth/authorize/consent'] &&
+                    'origin' in req.headers && req.headers['origin'] == ['https://xnet.example.invalid'])))
+            ))
+        )
+    actions:
+      - type: forward-internal
+        config:
+          url: https://xnet-development.internal
+          on_error: halt
+  - name: Reject unmatched XNet requests
+    expressions:
+      - >-
+        req.url.path in ['/xnet-mcp', '/.well-known/oauth-authorization-server/xnet',
+          '/.well-known/oauth-protected-resource/xnet-mcp'] ||
+        req.url.path.startsWith('/xnet/oauth/')
+    actions:
+      - type: custom-response
+        config:
+          status_code: 404
+          body: Not found

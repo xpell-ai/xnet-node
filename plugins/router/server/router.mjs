@@ -51,6 +51,35 @@ export async function createRouter({ configPath, workFolder, port }) {
   return {
     modules: host.nodeOptions()._modules,
     snapshot: () => admin.snapshot(host._module.get_readiness()),
+    echoBinding(principalId, token, messageType) {
+      const identity = credentials.get(token);
+      const principal = identity?._principal;
+      if (principal?._principal_id !== principalId || !Number.isFinite(identity._expires_at)
+        || identity._expires_at <= Date.now()) {
+        throw new Error("Echo requires its own active XNet credential");
+      }
+      const { grants, endpoints, routes } = config._provisioning;
+      const grant = grants.find((entry) => entry._tenant_id === principal._tenant_id
+        && entry._principal_id === principalId);
+      const address = grant?._source?._address;
+      const echo = endpoints.find((entry) => entry._id === address?._endpoint_id
+        && entry._address._tenant_id === principal._tenant_id);
+      if (!grant?._enabled || grant._source?._kind !== "endpoint" || !echo?._enabled
+        || echo._kind !== "agent" || echo._name !== "echo"
+        || grant._receive_endpoint_ids.length !== 1 || grant._receive_endpoint_ids[0] !== echo._id) {
+        throw new Error("Echo requires a grant scoped to the Echo endpoint");
+      }
+      for (const permission of ["submit", "receive", "ack", "status"]) store.authorizePrincipal(principal, permission);
+      const route = routes.find((entry) => entry._tenant_id === principal._tenant_id && entry._enabled
+        && entry._source._kind === "endpoint" && entry._source._address._endpoint_id === echo._id
+        && entry._message_type === messageType);
+      const agent = endpoints.find((entry) => entry._id === route?._destination._endpoint_id
+        && entry._address._tenant_id === principal._tenant_id);
+      if (!agent?._enabled || agent._kind !== "agent" || agent._id === echo._id || agent._name.length > 64) {
+        throw new Error("Echo requires an enabled route to another agent");
+      }
+      return { address, recipient: agent._name, destination: route._destination };
+    },
     async start() {
       await host.start(listener);
       await new Promise((resolve, reject) => {

@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Review Echo Action</title>
+<style>
+  :root { color-scheme: light dark; font: 14px/1.5 system-ui; }
+  body { margin: 12px; color: CanvasText; background: Canvas; }
+  h2 { font-size: 1.1rem; margin: 0; }
+  p { margin: 8px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+  button { font: inherit; margin: 0 6px 0 0; padding: 5px 12px; }
+</style>
+<h2>Review Echo Action</h2>
+<p id="terms"></p>
+<p id="details"></p>
+<button id="confirm" type="button" disabled>Confirm</button>
+<button id="cancel" type="button" disabled>Cancel</button>
+<p id="status" role="status">Waiting for the proposed Action.</p>
+<script>
+  const terms = document.querySelector("#terms");
+  const details = document.querySelector("#details");
+  const status = document.querySelector("#status");
+  const buttons = [...document.querySelectorAll("button")];
+  let action;
+  let decisionId;
+  const send = (message) => parent.postMessage({ jsonrpc: "2.0", ...message }, "*");
+  const labels = {
+    send: "Send a message",
+    "claim-inbox": "Claim the next inbox message",
+    "ack-processed": "Acknowledge processing",
+  };
+  const setButtons = (enabled) => buttons.forEach((button) => { button.disabled = !enabled; });
+  const resize = new ResizeObserver(() => send({
+    method: "ui/notifications/size-changed", params: { height: document.documentElement.scrollHeight },
+  }));
+  addEventListener("message", ({ source, data }) => {
+    if (source !== parent || data?.jsonrpc !== "2.0") return;
+    if (data.id === 1 && data.result) {
+      send({ method: "ui/notifications/initialized" });
+      resize.observe(document.body);
+    } else if (data.method === "ui/notifications/tool-result" && !action) {
+      const proposal = data.params?.structuredContent;
+      if (proposal?._status !== "pending" || !Object.hasOwn(labels, proposal.operation)) return;
+      action = proposal;
+      const { recipient, text, message_id } = action.terms;
+      terms.textContent = [labels[action.operation], recipient, text, message_id].filter(Boolean).join("\n");
+      details.textContent = action.action_id + "\nExpires " + new Date(action.expires_at).toLocaleString();
+      status.textContent = "Check the terms before deciding.";
+      setButtons(Date.now() < action.expires_at);
+    } else if (decisionId && data.id === decisionId) {
+      const result = data.result?.structuredContent;
+      if (!data.error && !data.result?.isError && result?.action_id === action.action_id) {
+        const receipt = result.result?.receipt_id ?? result.result?.message_id;
+        status.textContent = [result.status, receipt].filter(Boolean).join(" · ");
+      } else {
+        status.textContent = "Decision unavailable. Check the local Action before trying again.";
+      }
+    } else if (["ping", "ui/resource-teardown"].includes(data.method) && data.id !== undefined) {
+      send({ id: data.id, result: {} });
+    }
+  });
+  for (const button of buttons) button.addEventListener("click", () => {
+    if (!action || decisionId || Date.now() >= action.expires_at) return;
+    setButtons(false);
+    status.textContent = "Submitting decision…";
+    decisionId = 2;
+    send({ id: decisionId, method: "tools/call", params: {
+      name: button.id === "confirm" ? "echo_confirm_action" : "echo_cancel_action",
+      arguments: { action_id: action.action_id },
+    } });
+  });
+  send({ id: 1, method: "ui/initialize", params: {
+    protocolVersion: "2026-01-26", appInfo: { name: "Echo Action", version: "1.0.0" },
+    appCapabilities: { availableDisplayModes: ["inline"] },
+  } });
+</script>
+</html>
