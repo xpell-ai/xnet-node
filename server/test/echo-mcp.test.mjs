@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -341,10 +341,111 @@ test("Echo XMCP isolates identity and prepares owner Actions for the durable CLI
     assert.equal((await callResult("echo_delivery_status", { message_id: unrelatedId })).isError, true);
 
     await router.stop();
-    router = await startRouter(t, workFolder, env);
+    const standingPath = join(workFolder, "standing-grant.json");
+    router = await startRouter(t, workFolder, { ...env, XNET_ECHO_STANDING_GRANT_FILE: standingPath });
     assert.deepEqual(await call("echo_delivery_status", { message_id: sent.message_id }),
       { message_id: sent.message_id, delivery_state: "processed", receipt_id: receipt });
     assert.deepEqual(await call("echo_delivery_status", { message_id: replyId }), processed);
+
+    const standingNames = ["echo_send_standing", "echo_claim_inbox_standing", "echo_ack_processed_standing"];
+    const standingTools = (await rpc("tools/list", {})).tools.filter(({ name }) => standingNames.includes(name));
+    assert.equal(standingTools.length, 3);
+    assert.ok(standingTools.every(({ _meta, annotations }) => !_meta.ui && annotations.readOnlyHint === false));
+    const sendStanding = "echo_send_standing";
+    const summary = "Expand this structured test brief for the implementation team. Walk through each example.\n"
+      + "Input: \"closed JSON\". Expected: café, telescope 🔭, and clear boundary checks.\n".repeat(155);
+    const atBudget = (text, bytes) => text + "x".repeat(bytes - Buffer.byteLength(JSON.stringify(text)));
+    const longText = atBudget(summary, 31 * 1024);
+    const request = { recipient: "agent-a", text: longText, message_key: randomUUID() };
+    const deny = async (name, args, access) => {
+      const result = await callResult(name, args, access);
+      assert.ok(result.isError || result.error || result.status >= 400, "Expected MCP call to be denied");
+    };
+    const standingAdmin = await openAdmin(t, router.viewerOrigin);
+    const originalCount = (await standingAdmin.snapshot())._messages.length;
+    await deny(sendStanding, request);
+
+    const configured = JSON.parse(await readFile(routerPath, "utf8"))._provisioning.endpoints;
+    const endpoint = (name) => configured.find((entry) => entry._name === name)._id;
+    const oauth = verify_jwt(token, { _secret: jwtSecret, _issuer: testIssuer });
+    const policy = {
+      _grant_id: oauth.grant_id,
+      _family_id: oauth.family_id,
+      _echo_endpoint_id: endpoint("echo"),
+      _recipient_endpoint_id: endpoint("agent-a"),
+      _operations: ["send", "claim-inbox", "ack-processed"],
+      _expires_at: Date.now() + 60_000,
+    };
+    const writePolicy = (changes = {}) => writeFile(standingPath, JSON.stringify({ ...policy, ...changes }), { mode: 0o600 });
+    await writePolicy({ _expires_at: Date.now() - 1000 });
+    await deny(sendStanding, request);
+    await writePolicy({ _recipient_endpoint_id: endpoint("agent-b") });
+    await deny(sendStanding, request);
+    await writePolicy({ _operations: ["claim-inbox"] });
+    await deny(sendStanding, request);
+    await writePolicy();
+    await chmod(standingPath, 0o640);
+    await deny(sendStanding, request);
+    await chmod(standingPath, 0o600);
+    await deny(sendStanding, request, (await getGrant("xpell:read xpell:write")).access_token);
+    await deny(sendStanding, { ...request, recipient: "agent-b" });
+    await deny(sendStanding, { ...request, text: longText + "x" });
+    await deny(sendStanding, { ...request, text: "🔭".repeat(7936) });
+    assert.equal((await callResult(sendStanding, { ...request, text: "x".repeat(32768) })).status, 413);
+    assert.equal((await standingAdmin.snapshot())._messages.length, originalCount);
+
+    const manual = await call("echo_send", { recipient: "agent-a", text: longText });
+    assert.equal(manual._status, "pending");
+    assert.equal(manual.terms.text, longText);
+    assert.equal((await call("echo_cancel_action", { action_id: manual.action_id })).status, "cancelled");
+    const automatic = await call(sendStanding, request);
+    assert.deepEqual(await call(sendStanding, request), automatic);
+    await deny(sendStanding, { ...request, text: "A different message with the same key" });
+    assert.equal((await standingAdmin.snapshot())._messages.length, originalCount + 1);
+
+    const standingAgent = { ...agentEnv, XNET_ROUTER_URL: router.url };
+    const replyOutput = (await execute(process.execPath, [agentPath("agent-a"), "receive-reply"], {
+      env: standingAgent, timeout: 12_000,
+    })).stdout;
+    assert.ok(replyOutput.includes(JSON.stringify(longText)), "Agent A received the complete boundary-sized prompt");
+    const agentReceipt = replyOutput.match(new RegExp(`acknowledged ${automatic.message_id} receipt ([0-9a-f-]+)`))?.[1];
+    assert.ok(agentReceipt);
+    const automaticReply = replyOutput.match(/accepted ([0-9a-f-]+) durably_accepted/)?.[1];
+    assert.ok(automaticReply);
+    assert.deepEqual(await call("echo_claim_inbox_standing"), { message_id: automaticReply });
+    assert.deepEqual(await call("echo_read_inbox"), {
+      messages: [{ message_id: automaticReply, sender: "agent-a", text: replyText }],
+    });
+    await deny("echo_ack_processed_standing", { message_id: randomUUID() });
+    const echoReceipt = await call("echo_ack_processed_standing", { message_id: automaticReply });
+    assert.equal(echoReceipt.delivery_state, "processed");
+    for (const [id, receipt_id] of [[automatic.message_id, agentReceipt], [automaticReply, echoReceipt.receipt_id]]) {
+      assert.deepEqual(await call("echo_delivery_status", { message_id: id }),
+        { message_id: id, delivery_state: "processed", receipt_id });
+    }
+
+    // The Router can accept larger inbound envelopes than OAuth MCP admission accepts for sends.
+    const inboundText = atBudget(summary, 63 * 1024);
+    const inbound = (await execute(process.execPath, [agentPath("agent-a"), "send", "near-envelope-bound", inboundText],
+      { env: standingAgent, timeout: 6000 })).stdout.match(/accepted ([0-9a-f-]+) durably_accepted/)?.[1];
+    assert.ok(inbound);
+    assert.deepEqual(await call("echo_claim_inbox_standing"), { message_id: inbound });
+    assert.deepEqual(await call("echo_read_inbox"), { messages: [{ message_id: inbound, sender: "agent-a", text: inboundText }] });
+    assert.equal((await call("echo_ack_processed_standing", { message_id: inbound })).delivery_state, "processed");
+    assert.deepEqual(await call("echo_claim_inbox_standing"), { empty: true });
+
+    await unlink(standingPath);
+    await deny(sendStanding, { ...request, message_key: randomUUID() });
+    await writePolicy();
+    assert.equal((await fetch(`${router.viewerOrigin}${oauthPath}/revoke`, {
+      method: "POST", headers: forwarded, body: new URLSearchParams({
+        token: live.refresh_token, client_id: testClient, resource: profile._resource_url,
+      }),
+    })).status, 200);
+    await deny(sendStanding, { ...request, message_key: randomUUID() });
+    const lastSnapshot = await standingAdmin.snapshot();
+    assert.equal(lastSnapshot._messages.length, originalCount + 3);
+    assert.doesNotMatch(JSON.stringify(lastSnapshot), /Expand this structured test brief/);
   } finally {
     try {
       await router?.stop();
