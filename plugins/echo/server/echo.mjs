@@ -14,6 +14,7 @@ import { z } from "zod";
 
 import { openEchoActions } from "./actions.mjs";
 import { createEchoRegistry } from "./exposure.mjs";
+import { permitsStandingGrant, sameEchoGrant } from "./standing-grant.mjs";
 import {
   chatGPTClient, createEchoAuth, echoGrant, echoIdentity, echoOAuthNamespace, readEchoAccess, withEchoWriteGrant,
 } from "./oauth.mjs";
@@ -113,7 +114,7 @@ class EchoModule extends XModule {
     const sender = source === this.route.destination._endpoint_id ? this.recipient : source ?? "provider account";
     const text = envelope._payload._data?.text;
     return { messages: [{
-      message_id: claim.message_id, sender, ...(typeof text === "string" && { text: text.slice(0, 1000) }),
+      message_id: claim.message_id, sender, ...(typeof text === "string" && { text }),
     }] };
   }
 
@@ -135,9 +136,9 @@ class EchoModule extends XModule {
     return action;
   }
 
-  async executeApproved(action) {
+  async executeApproved(action, grant) {
     const command = { _module: "xnet-echo", _op: action.operation, _params: {} };
-    this.#allowedCommands.set(command, action);
+    this.#allowedCommands.set(command, { ...action, grant });
     try {
       return await _x.execute(command);
     } finally {
@@ -149,7 +150,7 @@ class EchoModule extends XModule {
     const action = this.#confirmed(command);
     const accepted = await this.#call("submit", {
       message_type: messageType, destination: this.route.destination,
-      idempotency_key: action.action_id,
+      idempotency_key: action.grant.standing ? `echo-standing:${action.terms.message_key}` : action.action_id,
       payload: {
         _mode: "inline", _content_type: "application/json", _schema_id: messageType,
         _data: { text: action.terms.text },
@@ -163,8 +164,13 @@ class EchoModule extends XModule {
     const action = this.#confirmed(command);
     const session = await this.#connect();
     const prior = this.currentClaim();
-    if (prior) return { message_id: prior.message_id };
-    // Register or renew only within the approved receive Action.
+    if (prior) {
+      if (action.grant.standing && !sameEchoGrant(prior.grant, action.grant)) {
+        throw new Error("Current Echo claim belongs to another grant");
+      }
+      return { message_id: prior.message_id };
+    }
+    // Register or renew only within an approved receive Action.
     const registration = this.#registration;
     this.#registration = registration?._lease_expires_at > Date.now()
       ? await this.#call("renew-registration", {
@@ -182,7 +188,7 @@ class EchoModule extends XModule {
       this.route.address._tenant_id, this.route.address._endpoint_id, messageId,
     ])).digest("hex");
     const receiptId = `${digest.slice(0, 8)}-${digest.slice(8, 12)}-8${digest.slice(13, 16)}-8${digest.slice(17, 20)}-${digest.slice(20, 32)}`;
-    this.#claim = { message_id: messageId, receipt_id: receiptId, dispatch: dispatched };
+    this.#claim = { message_id: messageId, receipt_id: receiptId, dispatch: dispatched, grant: action.grant };
     return { message_id: messageId };
   }
 
@@ -218,6 +224,7 @@ class EchoModule extends XModule {
 export async function createEcho({ configPath, router, workFolder }) {
   if (!router) throw new Error("XNET_ECHO_CONFIG requires XNET_ROUTER_CONFIG");
   const operatorToken = process.env.XNET_ECHO_OPERATOR_TOKEN;
+  const standingPath = process.env.XNET_ECHO_STANDING_GRANT_FILE;
   if (!operatorToken || operatorToken.length < 32 || (process.env.XAUTH_JWT_SECRET?.length ?? 0) < 32
     || operatorToken === process.env.XAUTH_JWT_SECRET) {
     throw new Error("Echo requires independent XNET_ECHO_OPERATOR_TOKEN and XAUTH_JWT_SECRET values of at least 32 characters");
@@ -273,32 +280,37 @@ export async function createEcho({ configPath, router, workFolder }) {
   let authLoading;
   let deciding;
 
-  async function prepare(op, args) {
+  async function prepare(op, args, standing) {
     const grant = requestGrant.getStore();
     const proposal = await withEchoWriteGrant(profile, grant, async () => {
+      if (standing && !await permitsStandingGrant(standingPath, grant, route, op)) return null;
+      const binding = standing ? { ...grant, standing: true } : grant;
       if (op === "ack-processed") {
         const claim = module.currentClaim();
-        if (!claim || claim.message_id !== args.message_id) throw new Error("No current Echo claim");
+        if (!claim || claim.message_id !== args.message_id || (standing && !sameEchoGrant(claim.grant, binding))) {
+          throw new Error("No current Echo claim for this grant");
+        }
         return actions.prepare(op, {
           ...args, attempt_id: claim.dispatch._attempt_id, receipt_id: claim.receipt_id,
-        }, grant, claim.dispatch._claim_expires_at);
+        }, binding, claim.dispatch._claim_expires_at);
       }
-      return actions.prepare(op, args, grant);
+      return actions.prepare(op, args, binding);
     });
     if (!proposal) throw new Error("An active Echo OAuth write grant is required");
     return proposal;
   }
 
-  async function decide(id, decision, grant, expectedApproval) {
+  async function decide(id, decision, grant, { expectedApproval, standing = false } = {}) {
     if (!handler || deciding || !grant) return null;
     const action = actions.inspect(id);
     const bound = actions.grant(id);
-    if (!action || action.status !== "pending" || grant.grant_id !== bound?.grant_id
-      || grant.family_id !== bound.family_id
+    if (!action || action.status !== "pending" || !sameEchoGrant(grant, bound)
+      || (bound.standing === true) !== standing
       || (expectedApproval !== undefined && expectedApproval !== action.approval)) return null;
     deciding = withEchoWriteGrant(profile, grant, async () => {
+      if (standing && !await permitsStandingGrant(standingPath, grant, route, action.operation)) return null;
       if (decision === "cancel") return actions.cancel(id, action.approval);
-      return actions.confirm(id, action.approval, (approved) => module.executeApproved(approved));
+      return actions.confirm(id, action.approval, (approved) => module.executeApproved(approved, bound));
     });
     try {
       return await deciding;
@@ -347,14 +359,14 @@ export async function createEcho({ configPath, router, workFolder }) {
       app.post("/xnet-mcp-actions/:id/confirm", owner, async (req, res) => {
         if (typeof req.body?.approval !== "string") return res.sendStatus(409);
         const id = req.params.id;
-        const action = await decide(id, "confirm", actions.grant(id), req.body.approval);
+        const action = await decide(id, "confirm", actions.grant(id), { expectedApproval: req.body.approval });
         if (!action) return res.sendStatus(409);
         res.status(action.status === "executed" ? 200 : 502).json(action);
       });
       app.post("/xnet-mcp-actions/:id/cancel", owner, async (req, res) => {
         if (typeof req.body?.approval !== "string") return res.sendStatus(409);
         const id = req.params.id;
-        const action = await decide(id, "cancel", actions.grant(id), req.body.approval);
+        const action = await decide(id, "cancel", actions.grant(id), { expectedApproval: req.body.approval });
         if (!action) return res.sendStatus(409);
         res.json(action);
       });
@@ -363,8 +375,16 @@ export async function createEcho({ configPath, router, workFolder }) {
       await authLoading;
       if (_x.getModule("xauth") !== auth) throw new Error("Echo XAuth was not registered");
       module.url = routerUrl;
-      const registry = await createEchoRegistry(module, prepare,
-        (id, decision) => decide(id, decision, requestGrant.getStore()));
+      const registry = await createEchoRegistry(module, {
+        prepare,
+        decide: (id, decision) => decide(id, decision, requestGrant.getStore()),
+        ...(standingPath && {
+          standing: {
+            permits: (op) => permitsStandingGrant(standingPath, requestGrant.getStore(), route, op),
+            confirm: (id) => decide(id, "confirm", requestGrant.getStore(), { standing: true }),
+          },
+        }),
+      });
       handler = createXpellMCPRequestHandler({ _registry: registry, _settings: { ...settings, enabled: true } });
     },
     async stop() {

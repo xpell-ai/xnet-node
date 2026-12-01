@@ -49,6 +49,13 @@ Echo and Agent A round trip through the real MCP listener and CLI. Both
 processing receipts survive restart. The native Admin Console receives
 metadata only.
 
+The same test qualifies standing authorization against the real Router
+and Agent A CLI. It verifies the default review path, rejection of missing,
+expired, revoked and mismatched grants, send retry deduplication, the
+31 KiB send boundary, and a 63 KiB inbound projection. It uses a loopback
+MCP client to verify server behavior. Live ChatGPT standing-tool prompts
+require separate verification after an approved activation.
+
 For first-time setup of a designated development instance, prepare the
 synthetic Router and login files in a private directory with the existing
 fixture helper. While the instance above is running, reuse it for manual
@@ -119,6 +126,61 @@ delivery status before recreating an uncertain Action. After confirming an
 inbox claim, read the reply and confirm processing before the XNet lease
 expires. XNet owns the mailbox retry and durable ACK. The active claimed
 message remains in memory for the Router session.
+
+### Standing messaging authorization
+
+The original send, claim and ACK tools continue to prepare a per-message
+Action. To enable standing messaging, an operator must configure
+`XNET_ECHO_STANDING_GRANT_FILE` at launch and supply a private, owner-owned
+regular file with mode `0600`. Leave it unset to omit the three
+`echo_*_standing` tools. A configured path with no valid file denies those
+tools. The running development instance requires a separately authorized
+activation to pick up this feature.
+
+The operator records the exact OAuth grant and family from a reviewed Echo
+Action. In a private read-only inspection of `xnet-echo-actions.sqlite`,
+retrieve only those two identifiers from `oauth_grant` for the exact
+`echo_action.id` with `state = 'executed'`. Use the Echo and recipient
+endpoint IDs from the active Router profile. The standing file has this
+shape. Replace the sample expiry of zero with the approved future expiry
+in Unix milliseconds.
+
+```json
+{
+  "_grant_id": "abcdefghijklmnopqrstuv",
+  "_family_id": "abcdefghijklmnopqrstuv",
+  "_echo_endpoint_id": "00000000-0000-4000-8000-000000000003",
+  "_recipient_endpoint_id": "00000000-0000-4000-8000-000000000004",
+  "_expires_at": 0,
+  "_operations": ["send", "claim-inbox", "ack-processed"]
+}
+```
+
+Only list the operations the operator approves. Send targets the configured
+peer. Claim accesses one message in Echo's XNet-authorized endpoint mailbox.
+ACK requires the current claim held under the same OAuth grant. Use
+`echo_send_standing` with a `message_key` UUID and reuse that key for retries
+of the same send. Use `echo_claim_inbox_standing`, read the claim through
+`echo_read_inbox`, then call `echo_ack_processed_standing` with its message ID.
+Empty claims return `{"empty":true}`. Other tools keep their existing policy.
+
+XMCP validates each tool call and prepares a pending Action. The host checks
+standing authorization again before executing that exact Action. Remove the
+file, expire it, remove an operation, or revoke the OAuth grant to deny
+subsequent execution. A processing ACK records the mailbox outcome. Tasks
+described by the message require their own authority. ChatGPT controls its
+own tool prompts independently of the XNet host.
+
+### Message size
+
+Send accepts up to 31 KiB for the UTF-8 encoded JSON text string, including
+quotes and escapes. The remaining space covers the RPC and argument fields
+under XNode's 32 KiB OAuth MCP request limit. XNet validates the complete
+envelope against 64 KiB. Wormholes v2 accepts frames up to 128 KiB on the
+Router listener. Inbox reads project an authorized message within XMCP's
+64 KiB result budget and return the full bounded projection with XMCP's
+credential and local-path redaction. Values over the configured bounds
+return an error.
 
 ## Same-host routing
 
