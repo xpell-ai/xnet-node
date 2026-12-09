@@ -10,7 +10,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
-import { sign_jwt, verify_jwt } from "@xpell/node";
+import { hash_secret, sign_jwt, verify_jwt } from "@xpell/node";
 
 import { writeEchoFixture } from "./agents/echo-fixture.mjs";
 import { openAdmin, startRouter } from "./router-harness.mjs";
@@ -452,5 +452,176 @@ test("Echo XMCP isolates identity and prepares owner Actions for the durable CLI
     } finally {
       await rm(workFolder, { recursive: true, force: true });
     }
+  }
+});
+
+test("one MCP endpoint isolates two OAuth identities and keeps Echo's grant and pending Action", { timeout: 60_000 }, async (t) => {
+  const folder = await mkdtemp(join(tmpdir(), "xnet-identities-"));
+  let router;
+  try {
+    const origin = await openClientMetadata(t);
+    const client = origin + "/client.json";
+    const redirect = origin + "/callback";
+    const echoPassword = randomBytes(24).toString("hex");
+    const scottyPassword = randomBytes(24).toString("hex");
+    const { profile: echo, profilePath, routerPath } = await writeEchoFixture(folder, origin, client, echoPassword);
+    const config = JSON.parse(await readFile(routerPath, "utf8"));
+    const { endpoints, grants, routes } = config._provisioning;
+    const oldGrant = grants.find(({ _principal_id }) => _principal_id === echo._principal_id);
+    const echoAddress = oldGrant._source._address;
+    const echoEndpoint = endpoints.find(({ _id }) => _id === echoAddress._endpoint_id);
+    const scottyId = randomUUID();
+    const scottyAddress = { _tenant_id: echoAddress._tenant_id, _endpoint_id: scottyId };
+    const scottySource = { _kind: "endpoint", _address: scottyAddress };
+    const scottyPrincipal = { _tenant_id: echoAddress._tenant_id, _principal_id: randomUUID() };
+    const scottyToken = randomBytes(32).toString("hex");
+    const replyType = "test.scotty.reply.v1";
+    endpoints.push({ ...echoEndpoint, _id: scottyId, _address: scottyAddress, _name: "scotty",
+      _accepted_message_types: [replyType] });
+    grants.push({ ...oldGrant, ...scottyPrincipal, _source: scottySource, _receive_endpoint_ids: [scottyId] });
+    const route = routes.find(({ _source }) => _source._address._endpoint_id === echoEndpoint._id);
+    routes.push(
+      { ...route, _id: randomUUID(), _source: scottySource, _destination: echoAddress },
+      { ...route, _id: randomUUID(), _message_type: replyType, _destination: scottyAddress },
+    );
+    config._credentials.push({ _principal: scottyPrincipal, _token: scottyToken, _expires_at: 4102444800000 });
+    await writeFile(routerPath, JSON.stringify(config));
+    const echoProfile = { ...echo, _profile_id: randomUUID(), _display_name: "Echo",
+      _peers: [{ _name: "agent-a", _message_type: "test.message.v1" }, { _name: "scotty", _message_type: replyType }] };
+    const scottyProfile = { ...echo, _user_id: randomUUID(), _account_id: randomUUID(),
+      _login_email: "scotty@example.invalid", _login_password_hash: hash_secret(scottyPassword),
+      _principal_id: scottyPrincipal._principal_id, _router_token: scottyToken,
+      _profile_id: randomUUID(), _display_name: "Scotty",
+      _peers: [{ _name: "echo", _message_type: "test.message.v1" }] };
+    const jwtSecret = randomBytes(32).toString("hex");
+    const env = { XNET_ROUTER_CONFIG: routerPath, XNET_ECHO_CONFIG: profilePath,
+      XNET_ECHO_OPERATOR_TOKEN: randomBytes(32).toString("hex"), XAUTH_JWT_SECRET: jwtSecret };
+    const proxy = { "X-Forwarded-Host": new URL(origin).host, "X-Forwarded-Proto": "http" };
+    const browser = { ...proxy, Origin: origin };
+    const scope = "xpell:read xpell:write";
+
+    async function authorize(profile, password, accepted = true) {
+      const verifier = randomBytes(32).toString("base64url");
+      const state = randomBytes(16).toString("hex");
+      const params = new URLSearchParams({ response_type: "code", client_id: client, redirect_uri: redirect,
+        code_challenge: createHash("sha256").update(verifier).digest("base64url"), code_challenge_method: "S256",
+        resource: echo._resource_url, scope, state });
+      const form = await fetch(router.viewerOrigin + "/xnet/oauth/authorize?" + params, { headers: proxy });
+      assert.equal(form.status, 200);
+      const requestId = (await form.text()).match(/name="request_id" value="([^"]+)"/)?.[1];
+      assert.ok(requestId);
+      const login = await fetch(router.viewerOrigin + "/xnet/oauth/login", {
+        method: "POST", headers: browser, body: new URLSearchParams({
+          request_id: requestId, email: profile._login_email, password,
+        }),
+      });
+      assert.equal(login.status, accepted ? 200 : 400);
+      if (!accepted) {
+        assert.equal(login.headers.get("set-cookie"), null);
+        return;
+      }
+      const cookie = login.headers.get("set-cookie")?.split(";")[0];
+      assert.ok(cookie?.startsWith("xnet_oauth_session="));
+      const consent = await fetch(router.viewerOrigin + "/xnet/oauth/authorize/consent", {
+        method: "POST", headers: { ...browser, Cookie: cookie }, redirect: "manual",
+        body: new URLSearchParams({ request_id: requestId, action: "authorize" }),
+      });
+      assert.equal(consent.status, 302);
+      const callback = new URL(consent.headers.get("location"));
+      assert.equal(callback.searchParams.get("iss"), echo._issuer_url);
+      assert.equal(callback.searchParams.get("state"), state);
+      const token = await fetch(router.viewerOrigin + "/xnet/oauth/token", {
+        method: "POST", headers: proxy, body: new URLSearchParams({
+          grant_type: "authorization_code", code: callback.searchParams.get("code"), code_verifier: verifier,
+          client_id: client, redirect_uri: redirect, resource: echo._resource_url,
+        }),
+      });
+      assert.equal(token.status, 200);
+      return token.json();
+    }
+
+    async function rpc(access, method, params) {
+      const response = await fetch(router.viewerOrigin + "/xnet-mcp", {
+        method: "POST", headers: { ...proxy, "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream", ...(access && { Authorization: "Bearer " + access }) },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      });
+      if (!response.ok) return { status: response.status };
+      const body = await response.text();
+      const frame = JSON.parse(body.match(/^data:\s*(.*)$/m)?.[1] ?? body);
+      return frame.result ?? frame;
+    }
+    const call = (token, name, args = {}) => rpc(token, "tools/call", { name, arguments: args });
+    async function good(token, name, args) {
+      const out = await call(token, name, args);
+      assert.ok(out.structuredContent && !out.isError, JSON.stringify(out));
+      return out.structuredContent;
+    }
+    async function confirm(token, proposal) {
+      const action = await good(token, "echo_confirm_action", { action_id: proposal.action_id });
+      assert.equal(action.status, "executed");
+      return action.result;
+    }
+
+    router = await startRouter(t, folder, env);
+    const existing = await authorize(echo, echoPassword);
+    const oldEcho = existing.access_token;
+    const oldAction = await good(oldEcho, "echo_send", { recipient: "agent-a", text: "Existing pending Action" });
+    await router.stop();
+    await writeFile(profilePath, JSON.stringify({ _profiles: [echoProfile, scottyProfile] }));
+    router = await startRouter(t, folder, env);
+
+    assert.equal((await rpc("", "tools/list", {})).status, 401);
+    await authorize(scottyProfile, echoPassword, false);
+    const independent = await authorize(scottyProfile, scottyPassword);
+    const scotty = independent.access_token;
+    const catalog = (await rpc(scotty, "tools/list", {})).tools;
+    assert.equal(catalog.find(({ name }) => name === "xnet_profile")._meta["openai/profile"], true);
+    assert.ok(!catalog.some(({ name }) => name.endsWith("_standing")));
+    assert.deepEqual(await good(oldEcho, "xnet_profile"), { id: echoProfile._profile_id, name: "Echo" });
+    assert.deepEqual(await good(scotty, "xnet_profile"), { id: scottyProfile._profile_id, name: "Scotty" });
+    assert.deepEqual((await good(oldEcho, "echo_list_agents")).agents, ["agent-a", "scotty"]);
+    assert.deepEqual((await good(scotty, "echo_list_agents")).agents, ["echo"]);
+    assert.ok(!(await call(scotty, "echo_send", { recipient: "agent-a", text: "outside the configured route" })).structuredContent);
+    assert.ok((await call(scotty, "echo_confirm_action", { action_id: oldAction.action_id })).isError);
+    const oldMessage = await confirm(oldEcho, oldAction);
+    assert.ok((await call(scotty, "echo_delivery_status", { message_id: oldMessage.message_id })).isError);
+
+    const sent = await confirm(scotty, await good(scotty, "echo_send", { recipient: "echo", text: "Scotty onboarding probe" }));
+    assert.deepEqual(await good(scotty, "echo_read_inbox"), { messages: [] });
+    const claim = await confirm(oldEcho, await good(oldEcho, "echo_claim_inbox"));
+    assert.equal(claim.message_id, sent.message_id);
+    assert.deepEqual((await good(oldEcho, "echo_read_inbox")).messages,
+      [{ message_id: sent.message_id, sender: "scotty", text: "Scotty onboarding probe" }]);
+    const ack = await confirm(oldEcho, await good(oldEcho, "echo_ack_processed", { message_id: sent.message_id }));
+    assert.equal(ack.delivery_state, "processed");
+    const reply = await confirm(oldEcho, await good(oldEcho, "echo_send", { recipient: "scotty", text: "Echo reply" }));
+    assert.equal((await confirm(scotty, await good(scotty, "echo_claim_inbox"))).message_id, reply.message_id);
+    assert.equal((await good(scotty, "echo_read_inbox")).messages[0].text, "Echo reply");
+    assert.equal((await confirm(scotty, await good(scotty, "echo_ack_processed",
+      { message_id: reply.message_id }))).delivery_state, "processed");
+
+    const claims = verify_jwt(scotty, { _secret: jwtSecret, _issuer: echo._issuer_url });
+    const mixedAccount = sign_jwt({ ...claims, _account_id: echo._account_id },
+      { _secret: jwtSecret, _issuer: echo._issuer_url, _expires_in: "5m" });
+    assert.equal((await call(mixedAccount, "xnet_profile")).status, 401);
+
+    const refreshed = await fetch(router.viewerOrigin + "/xnet/oauth/token", {
+      method: "POST", headers: proxy, body: new URLSearchParams({ grant_type: "refresh_token",
+        refresh_token: independent.refresh_token, client_id: client, resource: echo._resource_url }),
+    });
+    assert.equal(refreshed.status, 200);
+    const rotation = await refreshed.json();
+    assert.equal((await good(rotation.access_token, "xnet_profile")).id, scottyProfile._profile_id);
+    const revoked = await fetch(router.viewerOrigin + "/xnet/oauth/revoke", {
+      method: "POST", headers: proxy, body: new URLSearchParams({ token: rotation.refresh_token,
+        token_type_hint: "refresh_token", client_id: client, resource: echo._resource_url }),
+    });
+    assert.equal(revoked.status, 200);
+    assert.equal((await call(rotation.access_token, "xnet_profile")).status, 401);
+    assert.equal((await good(oldEcho, "xnet_profile")).id, echoProfile._profile_id);
+  } finally {
+    await router?.stop();
+    await rm(folder, { recursive: true, force: true });
   }
 });

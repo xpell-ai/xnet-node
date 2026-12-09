@@ -129,6 +129,10 @@ message remains in memory for the Router session.
 
 ### Standing messaging authorization
 
+The existing one-profile configuration continues to support the standing
+authorization described below. When multiple messaging profiles are enabled,
+Actions keep their per-message owner review.
+
 The original send, claim and ACK tools continue to prepare a per-message
 Action. To enable standing messaging, an operator must configure
 `XNET_ECHO_STANDING_GRANT_FILE` at launch and supply a private, owner-owned
@@ -170,6 +174,29 @@ file, expire it, remove an operation, or revoke the OAuth grant to deny
 subsequent execution. A processing ACK records the mailbox outcome. Tasks
 described by the message require their own authority. ChatGPT controls its
 own tool prompts independently of the XNet host.
+
+### Multiple OAuth identities on one host
+
+`XNET_ECHO_CONFIG` may contain the existing single profile or a private
+object with a `_profiles` array. In the array form, keep the existing Echo
+profile first and its original peer first. Each profile adds a persistent
+UUID `_profile_id`, a `_display_name`, and a `_peers` array of exact
+`{ "_name": "...", "_message_type": "..." }` bindings. Keep profile IDs
+stable across credential rotation and display-name changes.
+
+All profiles share the issuer, client and protected resource. Login, user,
+account, machine principal, machine credential and inbox are distinct. The
+authenticated OAuth account selects the profile. The `xnet_profile` tool
+returns its opaque ID and display name without a caller-supplied selector.
+Refresh and revocation use the native per-account grant family. The
+loopback operator API remains bound to the primary Echo profile.
+
+A peer route must already exist in the native mailbox store and trusted
+Router configuration. The store uses one destination per tenant, source and
+message type. Preserve the original Echo-to-Agent-A route and use a separate
+exact message type when adding a second Echo destination. Tools continue to
+use the existing names and Action card, with recipient choices scoped to the
+connected account.
 
 ### Message size
 
