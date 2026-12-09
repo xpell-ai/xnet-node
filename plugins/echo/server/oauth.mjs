@@ -29,7 +29,7 @@ export function createEchoAuth(profiles) {
       const identity = {
         _auth_type: "jwt", _user_id: profile._user_id, _account_id: profile._account_id, _clearance_level: 0,
       };
-      const token = sign_jwt(identity);
+      const token = sign_jwt({ ...identity, jti: randomBytes(16).toString("base64url") });
       const { iat, exp } = verify_jwt(token);
       const user = { _id: identity._user_id, email: profile._login_email, _clearance_level: 0 };
       const account = { _id: identity._account_id };
@@ -38,6 +38,12 @@ export function createEchoAuth(profiles) {
         _session: { ...identity, _authenticated: true, _token: token, _user: user, _account: account,
           _issued_at: iat, _expires_at: exp },
       };
+    }
+
+    async _authorize_req(command) {
+      const actor = await super._authorize_req(command);
+      const profile = actor._authenticated && profiles.find((entry) => echoIdentity(actor, entry));
+      return profile?._display_name ? { ...actor, _oauth_profile_label: profile._display_name } : actor;
     }
 
     async _create_oauth_authorization_code(command) {

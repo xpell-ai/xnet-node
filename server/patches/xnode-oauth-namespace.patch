@@ -42,34 +42,36 @@ index 0eeeb4a..e63d9be 100644
 -        (canonical === XAUTH_OAUTH_AUTHORIZATION_ENDPOINT &&
 +        (canonical === this.paths.authorize &&
 diff --git a/src/XServer/XWebServer.ts b/src/XServer/XWebServer.ts
-index c87d334..8bdf57f 100644
 --- a/src/XServer/XWebServer.ts
 +++ b/src/XServer/XWebServer.ts
-@@ -17 +17 @@ import enforce from "express-sslify";
+@@ -11,0 +12 @@
++import { createHash } from "node:crypto";
+@@ -17 +18 @@
 -import { OAuthMCPAdmission, OAUTH_MCP_MAX_PENDING } from "./OAuthMCPAdmission.js";
 +import { OAuthMCPAdmission, oauthMCPPaths, OAUTH_MCP_MAX_PENDING } from "./OAuthMCPAdmission.js";
-@@ -47,4 +46,0 @@ import {
+@@ -47,4 +47,0 @@
 -  XAUTH_OAUTH_AUTHORIZATION_ENDPOINT,
 -  XAUTH_OAUTH_AUTHORIZATION_SERVER_METADATA_PATH,
 -  XAUTH_OAUTH_REVOCATION_ENDPOINT,
 -  XAUTH_OAUTH_TOKEN_ENDPOINT,
-@@ -72,0 +69,4 @@ export type XWebRequest = Request;
+@@ -72,0 +70,4 @@
 +export type XWebOAuthMCPNamespace = {
 +  _issuer_path: string;
 +  _session_cookie: string;
 +};
-@@ -87,0 +88 @@ export const XWEB_AUTH_COOKIE_NAME = "xauth_session";
+@@ -87,0 +89 @@
 +const DEFAULT_AUTH_COOKIE = { name: XWEB_AUTH_COOKIE_NAME, path: "/" };
-@@ -382,0 +384,5 @@ export class XWebServer {
+@@ -382,0 +385,6 @@
 +  private _oauth_mcp_cookie = DEFAULT_AUTH_COOKIE;
++  private readonly _oauth_consent_sessions = new WeakMap<object, { session_digest?: string }>();
 +
 +  private get oauthPaths() {
 +    return this._oauth_mcp_admission?.paths ?? oauthMCPPaths();
 +  }
-@@ -390 +396 @@ export class XWebServer {
+@@ -390 +398 @@
 -  protectOAuthMCP(path: string): void {
 +  protectOAuthMCP(path: string, namespace?: XWebOAuthMCPNamespace): void {
-@@ -394 +400,9 @@ export class XWebServer {
+@@ -394 +402,9 @@
 -    this._oauth_mcp_admission = new OAuthMCPAdmission(path);
 +    if (namespace && (!/^\/[a-z0-9-]+$/.test(namespace._issuer_path)
 +      || !/^[a-zA-Z0-9_-]+$/.test(namespace._session_cookie)
@@ -80,41 +82,88 @@ index c87d334..8bdf57f 100644
 +    if (namespace) {
 +      this._oauth_mcp_cookie = { name: namespace._session_cookie, path: namespace._issuer_path + "/oauth" };
 +    }
-@@ -673 +687 @@ export class XWebServer {
+@@ -673 +689 @@
 -    this._app.get(XAUTH_OAUTH_AUTHORIZATION_SERVER_METADATA_PATH, (req, res) => {
 +    this._app.get(this.oauthPaths.metadata, (req, res) => {
-@@ -687 +701 @@ export class XWebServer {
+@@ -687 +703 @@
 -    this._app.get(XAUTH_OAUTH_AUTHORIZATION_ENDPOINT, this.wrapOAuthMCP(async (req, res) => {
 +    this._app.get(this.oauthPaths.authorize, this.wrapOAuthMCP(async (req, res) => {
-@@ -714 +728 @@ export class XWebServer {
+@@ -701 +717,7 @@
+-        const auth = await this.resolveOAuthBrowserAuth(req, res);
++        const session = this.readCookie(req, this._oauth_mcp_cookie.name) ?? undefined;
++        const auth = await this.resolveOAuthBrowserAuth(req, res, session);
++        if (this._oauth_mcp_cookie !== DEFAULT_AUTH_COOKIE) {
++          this._oauth_consent_sessions.set(pending, {
++            session_digest: auth && session ? createHash("sha256").update(session).digest("hex") : undefined,
++          });
++        }
+@@ -714 +736 @@
 -    this._app.post("/oauth/login", this.wrapOAuthMCP(async (req, res) => {
 +    this._app.post(this.oauthPaths.login, this.wrapOAuthMCP(async (req, res) => {
-@@ -715,0 +730 @@ export class XWebServer {
+@@ -715,0 +738 @@
 +        this.requireOAuthBrowserOrigin(req);
-@@ -734 +749 @@ export class XWebServer {
+@@ -717,0 +741 @@
++        const consent_session = this._oauth_consent_sessions.get(pending);
+@@ -734 +757,0 @@
 -        this.setAuthCookie(res, req, token, this.readAuthSessionExpiry(login_result));
+@@ -738,0 +762,8 @@
++        if (this._oauth_consent_sessions.get(pending) !== consent_session) {
++          this.renderOAuthLogin(res, pending);
++          return;
++        }
++        if (consent_session) {
++          consent_session.session_digest = createHash("sha256").update(token).digest("hex");
++        }
 +        this.setAuthCookie(res, req, token, this.readAuthSessionExpiry(login_result), this._oauth_mcp_cookie);
-@@ -745 +760 @@ export class XWebServer {
+@@ -745 +776 @@
 -    this._app.post("/oauth/authorize/consent", this.wrapOAuthMCP(async (req, res) => {
 +    this._app.post(this.oauthPaths.consent, this.wrapOAuthMCP(async (req, res) => {
-@@ -746,0 +762 @@ export class XWebServer {
+@@ -746,0 +778 @@
 +        this.requireOAuthBrowserOrigin(req);
-@@ -782 +798 @@ export class XWebServer {
+@@ -750,0 +783,7 @@
++        if (action === "switch_account" && this._oauth_mcp_cookie !== DEFAULT_AUTH_COOKIE) {
++          this._oauth_consent_sessions.set(pending, {});
++          this.clearAuthCookie(res, req, this._oauth_mcp_cookie);
++          this.renderOAuthLogin(res, pending);
++          return;
++        }
++
+@@ -751,0 +791 @@
++          this._oauth_consent_sessions.delete(pending);
+@@ -762,2 +802,9 @@
+-        const auth = await this.resolveOAuthBrowserAuth(req, res);
+-        if (!auth) {
++        const consent_session = this._oauth_consent_sessions.get(pending);
++        const consent_digest = consent_session?.session_digest;
++        const session = this.readCookie(req, this._oauth_mcp_cookie.name) ?? undefined;
++        const session_matches_consent = !consent_session
++          || (session && consent_digest === createHash("sha256").update(session).digest("hex"));
++        const consent_is_current = () => this._oauth_consent_sessions.get(pending) === consent_session
++          && consent_session?.session_digest === consent_digest;
++        const auth = await this.resolveOAuthBrowserAuth(req, res, session);
++        if (!auth || !session_matches_consent || !consent_is_current()) {
+@@ -782 +829 @@
 -            _route: "/oauth/authorize/consent",
 +            _route: this.oauthPaths.consent,
-@@ -797 +813 @@ export class XWebServer {
+@@ -785,0 +833,5 @@
++        if (!consent_is_current()) {
++          this.renderOAuthLogin(res, pending);
++          return;
++        }
++        this._oauth_consent_sessions.delete(pending);
+@@ -797 +849 @@
 -    this._app.post(XAUTH_OAUTH_TOKEN_ENDPOINT, this.wrapOAuthMCP(async (req, res) => {
 +    this._app.post(this.oauthPaths.token, this.wrapOAuthMCP(async (req, res) => {
-@@ -815 +831 @@ export class XWebServer {
+@@ -815 +867 @@
 -            _route: XAUTH_OAUTH_TOKEN_ENDPOINT,
 +            _route: this.oauthPaths.token,
-@@ -829 +845 @@ export class XWebServer {
+@@ -829 +881 @@
 -    this._app.post(XAUTH_OAUTH_REVOCATION_ENDPOINT, this.wrapOAuthMCP(async (req, res) => {
 +    this._app.post(this.oauthPaths.revoke, this.wrapOAuthMCP(async (req, res) => {
-@@ -843 +859 @@ export class XWebServer {
+@@ -843 +895 @@
 -            _route: XAUTH_OAUTH_REVOCATION_ENDPOINT,
 +            _route: this.oauthPaths.revoke,
-@@ -881,0 +898,7 @@ export class XWebServer {
+@@ -881,0 +934,7 @@
 +  private requireOAuthBrowserOrigin(req: express.Request) {
 +    if (this._oauth_mcp_cookie !== DEFAULT_AUTH_COOKIE
 +      && req.headers.origin !== new URL(this.resolveOAuthRouteContext(req)._issuer).origin) {
@@ -122,32 +171,40 @@ index c87d334..8bdf57f 100644
 +    }
 +  }
 +
-@@ -887 +910 @@ export class XWebServer {
+@@ -887 +946 @@
 -    const session_token = token_override ?? this.readCookie(req, XWEB_AUTH_COOKIE_NAME);
 +    const session_token = token_override ?? this.readCookie(req, this._oauth_mcp_cookie.name);
-@@ -908 +931 @@ export class XWebServer {
+@@ -908 +967 @@
 -      this.clearAuthCookie(res, req);
 +      this.clearAuthCookie(res, req, this._oauth_mcp_cookie);
-@@ -945 +968 @@ export class XWebServer {
+@@ -945 +1004 @@
 -        "<form class=\"xoauth-form\" method=\"post\" action=\"/oauth/login\">",
 +        `<form class="xoauth-form" method="post" action="${this.oauthPaths.login}">`,
-@@ -979 +1002 @@ export class XWebServer {
+@@ -967,0 +1027,2 @@
++    const namespaced = this._oauth_mcp_cookie !== DEFAULT_AUTH_COOKIE;
++    const profile = namespaced && typeof auth._oauth_profile_label === "string" ? auth._oauth_profile_label : user_id;
+@@ -974 +1035 @@
+-          ["Signed in as", user_id],
++          ["Signed in as", profile],
+@@ -979 +1040 @@
 -        "<form class=\"xoauth-actions\" method=\"post\" action=\"/oauth/authorize/consent\">",
 +        `<form class="xoauth-actions" method="post" action="${this.oauthPaths.consent}">`,
-@@ -1782,0 +1806 @@ export class XWebServer {
+@@ -981,0 +1043 @@
++        ...(namespaced ? ["<button class=\"xoauth-button xoauth-button-secondary\" type=\"submit\" name=\"action\" value=\"switch_account\">Use another account</button>"] : []),
+@@ -1782,0 +1845 @@
 +    cookie = DEFAULT_AUTH_COOKIE,
-@@ -1784 +1808 @@ export class XWebServer {
+@@ -1784 +1847 @@
 -    res.cookie(XWEB_AUTH_COOKIE_NAME, token, {
 +    res.cookie(cookie.name, token, {
-@@ -1788 +1812 @@ export class XWebServer {
+@@ -1788 +1851 @@
 -      path: "/",
 +      path: cookie.path,
-@@ -1795,2 +1819,2 @@ export class XWebServer {
+@@ -1795,2 +1858,2 @@
 -  private clearAuthCookie(res: express.Response, req: express.Request) {
 -    res.clearCookie(XWEB_AUTH_COOKIE_NAME, {
 +  private clearAuthCookie(res: express.Response, req: express.Request, cookie = DEFAULT_AUTH_COOKIE) {
 +    res.clearCookie(cookie.name, {
-@@ -1800 +1824 @@ export class XWebServer {
+@@ -1800 +1863 @@
 -      path: "/",
 +      path: cookie.path,
 diff --git a/src/index.ts b/src/index.ts

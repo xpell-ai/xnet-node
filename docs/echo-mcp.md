@@ -191,6 +191,11 @@ returns its opaque ID and display name without a caller-supplied selector.
 Refresh and revocation use the native per-account grant family. The
 loopback operator API remains bound to the primary Echo profile.
 
+The authorization page shows the signed-in profile. Select **Use another
+account** on that page to sign in again for the same pending authorization.
+This clears the browser's XNet OAuth session cookie. Existing connector
+grants stay active. Consent requires the browser session shown on the page.
+
 A peer route must already exist in the native mailbox store and trusted
 Router configuration. The store uses one destination per tenant, source and
 message type. Preserve the original Echo-to-Agent-A route and use a separate

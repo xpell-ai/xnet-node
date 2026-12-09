@@ -500,16 +500,51 @@ test("one MCP endpoint isolates two OAuth identities and keeps Echo's grant and 
     const browser = { ...proxy, Origin: origin };
     const scope = "xpell:read xpell:write";
 
-    async function authorize(profile, password, accepted = true) {
+    async function authorize(profile, password, accepted = true, switchFrom) {
       const verifier = randomBytes(32).toString("base64url");
       const state = randomBytes(16).toString("hex");
       const params = new URLSearchParams({ response_type: "code", client_id: client, redirect_uri: redirect,
         code_challenge: createHash("sha256").update(verifier).digest("base64url"), code_challenge_method: "S256",
         resource: echo._resource_url, scope, state });
-      const form = await fetch(router.viewerOrigin + "/xnet/oauth/authorize?" + params, { headers: proxy });
+      const form = await fetch(router.viewerOrigin + "/xnet/oauth/authorize?" + params, {
+        headers: { ...proxy, ...(switchFrom && { Cookie: switchFrom.cookie }) },
+      });
       assert.equal(form.status, 200);
-      const requestId = (await form.text()).match(/name="request_id" value="([^"]+)"/)?.[1];
+      const html = await form.text();
+      const pendingId = (page) => page.match(/name="request_id" value="([^"]+)"/)?.[1];
+      const requestId = pendingId(html);
       assert.ok(requestId);
+      const consent = (action, headers) => fetch(router.viewerOrigin + "/xnet/oauth/authorize/consent", {
+        method: "POST", headers, redirect: "manual",
+        body: new URLSearchParams({
+          request_id: requestId, action,
+          // These must never select the identity or replace the pending authorization.
+          user_id: "untrusted", account_id: "untrusted", scope: "untrusted",
+          state: "untrusted", client_id: "https://untrusted.invalid/client.json",
+          redirect_uri: "https://untrusted.invalid/callback", resource: "https://untrusted.invalid/mcp",
+          issuer: "https://untrusted.invalid", code_challenge: "untrusted",
+        }),
+      });
+      async function rejectsOldConsent() {
+        const stale = await consent("authorize", { ...browser, Cookie: switchFrom.cookie });
+        assert.equal(stale.status, 200);
+        assert.ok(!stale.headers.has("location"));
+        const page = await stale.text();
+        assert.ok(page.includes("Sign in to Xpell"));
+        assert.equal(pendingId(page), requestId);
+      }
+      if (switchFrom) {
+        assert.ok(html.includes("Use another account"));
+        assert.ok(html.includes(`<div class="xoauth-value">${switchFrom.name}</div>`));
+        assert.equal((await consent("switch_account", { ...proxy, Cookie: switchFrom.cookie })).status, 403);
+        const switched = await consent("switch_account", { ...browser, Cookie: switchFrom.cookie });
+        assert.equal(switched.status, 200);
+        assert.match(switched.headers.get("set-cookie"), /^xnet_oauth_session=; Path=\/xnet\/oauth;/);
+        const page = await switched.text();
+        assert.ok(page.includes("Sign in to Xpell"));
+        assert.equal(pendingId(page), requestId);
+        await rejectsOldConsent();
+      }
       const login = await fetch(router.viewerOrigin + "/xnet/oauth/login", {
         method: "POST", headers: browser, body: new URLSearchParams({
           request_id: requestId, email: profile._login_email, password,
@@ -522,12 +557,17 @@ test("one MCP endpoint isolates two OAuth identities and keeps Echo's grant and 
       }
       const cookie = login.headers.get("set-cookie")?.split(";")[0];
       assert.ok(cookie?.startsWith("xnet_oauth_session="));
-      const consent = await fetch(router.viewerOrigin + "/xnet/oauth/authorize/consent", {
-        method: "POST", headers: { ...browser, Cookie: cookie }, redirect: "manual",
-        body: new URLSearchParams({ request_id: requestId, action: "authorize" }),
-      });
-      assert.equal(consent.status, 302);
-      const callback = new URL(consent.headers.get("location"));
+      const loginPage = await login.text();
+      if (switchFrom) {
+        assert.notEqual(cookie, switchFrom.cookie);
+        assert.ok(loginPage.includes(`<div class="xoauth-value">${profile._display_name}</div>`));
+        assert.equal(pendingId(loginPage), requestId);
+        await rejectsOldConsent();
+      }
+      const authorized = await consent("authorize", { ...browser, Cookie: cookie });
+      assert.equal(authorized.status, 302);
+      const callback = new URL(authorized.headers.get("location"));
+      assert.equal(callback.origin + callback.pathname, redirect);
       assert.equal(callback.searchParams.get("iss"), echo._issuer_url);
       assert.equal(callback.searchParams.get("state"), state);
       const token = await fetch(router.viewerOrigin + "/xnet/oauth/token", {
@@ -537,7 +577,15 @@ test("one MCP endpoint isolates two OAuth identities and keeps Echo's grant and 
         }),
       });
       assert.equal(token.status, 200);
-      return token.json();
+      const result = await token.json();
+      const claims = verify_jwt(result.access_token, { _secret: jwtSecret, _issuer: echo._issuer_url });
+      assert.equal(claims.sub, profile._user_id);
+      assert.equal(claims._account_id, profile._account_id);
+      assert.equal(claims.client_id, client);
+      assert.equal(claims.aud, echo._resource_url);
+      assert.equal(claims.scope, scope);
+      assert.ok(claims.grant_id && claims.family_id);
+      return { ...result, cookie, claims };
     }
 
     async function rpc(access, method, params) {
@@ -573,8 +621,18 @@ test("one MCP endpoint isolates two OAuth identities and keeps Echo's grant and 
 
     assert.equal((await rpc("", "tools/list", {})).status, 401);
     await authorize(scottyProfile, echoPassword, false);
-    const independent = await authorize(scottyProfile, scottyPassword);
+    const independent = await authorize(scottyProfile, scottyPassword, true, {
+      cookie: existing.cookie, name: "Echo",
+    });
     const scotty = independent.access_token;
+    const switchedBack = await authorize(echoProfile, echoPassword, true, {
+      cookie: independent.cookie, name: "Scotty",
+    });
+    assert.equal(switchedBack.claims.sub, existing.claims.sub);
+    assert.notEqual(switchedBack.claims.family_id, existing.claims.family_id);
+    assert.notEqual(independent.claims.family_id, switchedBack.claims.family_id);
+    assert.deepEqual(await good(switchedBack.access_token, "xnet_profile"),
+      { id: echoProfile._profile_id, name: "Echo" });
     const catalog = (await rpc(scotty, "tools/list", {})).tools;
     assert.equal(catalog.find(({ name }) => name === "xnet_profile")._meta["openai/profile"], true);
     assert.ok(!catalog.some(({ name }) => name.endsWith("_standing")));
