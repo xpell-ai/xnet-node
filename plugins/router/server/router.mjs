@@ -51,7 +51,9 @@ export async function createRouter({ configPath, workFolder, port }) {
   return {
     modules: host.nodeOptions()._modules,
     snapshot: () => admin.snapshot(host._module.get_readiness()),
-    canReceiveStanding: admin.canReceiveStanding,
+    hasStandingInbound: admin.hasStandingInbound,
+    nextStandingEnvelope: admin.nextStandingEnvelope,
+    withStandingClaim: store.withStandingClaim.bind(store),
     messagingBinding(principalId, token, peers) {
       const identity = credentials.get(token);
       const principal = identity?._principal;

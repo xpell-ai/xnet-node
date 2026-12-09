@@ -1,5 +1,6 @@
 import { XError, XModule, XResponseOK, wsBroadcastScoped, wsGetConn } from "@xpell/node";
 import { SQLiteXNetStore, XNET_SCHEMA_VERSION } from "@xpell/xnet/server";
+import { XNET_LIMITS, xnetReject } from "@xpell/xnet/shared";
 import Database from "better-sqlite3";
 
 import app from "../xvm/xnet-admin/app.json" with { type: "json" };
@@ -24,10 +25,62 @@ export class XNetAdminModule extends XModule {
   }
 }
 
+const standingClaimPrefix = "echo-standing-claim:";
+
 // Notify only after the existing store operations have committed.
 export class RouterMailbox extends SQLiteXNetStore {
   #observedSockets = new WeakSet();
   #notificationPending = false;
+  #standingClaims = new Map();
+  #claimContext;
+
+  constructor(options) {
+    const claimContext = {};
+    super({
+      ...options,
+      _clock: () => claimContext.at ?? Date.now(),
+      _fault: (point) => {
+        // The native write transaction is locked here and has not leased the delivery.
+        if (point === "claim.after-attempt") claimContext.authorize?.();
+      },
+    });
+    this.#claimContext = claimContext;
+  }
+
+  async withStandingClaim({ actionId, principalId, registrationId, tenantId, authorize }, receive) {
+    const key = standingClaimPrefix + actionId;
+    if (this.#standingClaims.has(key)) xnetReject("E_XNET_FORBIDDEN");
+    this.#standingClaims.set(key, { principalId, registrationId, tenantId, authorize });
+    try {
+      return await receive(key);
+    } finally {
+      this.#standingClaims.delete(key);
+    }
+  }
+
+  claimNext(principal, registrationId, requestKey) {
+    if (typeof requestKey !== "string" || !requestKey.startsWith(standingClaimPrefix)) {
+      return super.claimNext(principal, registrationId, requestKey);
+    }
+    const claim = this.#standingClaims.get(requestKey);
+    if (!claim || claim.tenantId !== principal._tenant_id || claim.principalId !== principal._principal_id
+      || registrationId !== claim.registrationId) xnetReject("E_XNET_FORBIDDEN");
+    this.#standingClaims.delete(requestKey);
+    const now = Date.now();
+    const authorize = () => {
+      if (!claim.authorize(now)) xnetReject("E_XNET_FORBIDDEN");
+    };
+    authorize();
+    // Use the same selection timestamp throughout the synchronous native claim.
+    this.#claimContext.at = now;
+    this.#claimContext.authorize = authorize;
+    try {
+      return super.claimNext(principal, registrationId, requestKey);
+    } finally {
+      this.#claimContext.at = undefined;
+      this.#claimContext.authorize = undefined;
+    }
+  }
 
   #changed() {
     if (this.#notificationPending) return;
@@ -116,32 +169,32 @@ export function openAdminMailbox(mailbox) {
       ORDER BY m.accepted_at DESC, m.id DESC LIMIT 50
     `);
 
-    // receive-next leases from the whole inbox. Check both future routes and
-    // unprocessed rows left by earlier routes before authorizing a scoped receive.
-    const standingInbox = reader.prepare(`
-      SELECT NOT EXISTS (
-        SELECT 1 FROM xnet_route
-        WHERE tenant_id = @tenant AND endpoint_id = @inbox AND json_extract(definition, '$._enabled') = 1
-          AND (json_extract(definition, '$._source._kind') IS NOT 'endpoint'
-            OR json_extract(definition, '$._source._address._endpoint_id') IS NOT @peer
-            OR json_extract(definition, '$._source._address._tenant_id') IS NOT @tenant
-            OR message_type != @type)
-      ) AND NOT EXISTS (
-        SELECT 1 FROM xnet_delivery AS d
-        JOIN xnet_message AS m ON m.tenant_id = d.tenant_id AND m.id = d.message_id
-        WHERE d.tenant_id = @tenant AND d.endpoint_id = @inbox
-          AND d.state IN ('queued','leased','dispatched','retry_wait','uncertain')
-          AND (json_extract(m.envelope, '$._source._kind') IS NOT 'endpoint'
-            OR json_extract(m.envelope, '$._source._address._endpoint_id') IS NOT @peer
-            OR json_extract(m.envelope, '$._source._address._tenant_id') IS NOT @tenant
-            OR json_extract(m.envelope, '$._message_type') IS NOT @type)
-      ) AS allowed
+    const inboundRoute = reader.prepare(`
+      SELECT id FROM xnet_route
+      WHERE tenant_id = @tenant AND endpoint_id = @inbox AND message_type = @type
+        AND json_extract(definition, '$._enabled') = 1
+        AND json_extract(definition, '$._source._kind') = 'endpoint'
+        AND json_extract(definition, '$._source._address._tenant_id') = @tenant
+        AND json_extract(definition, '$._source._address._endpoint_id') = @peer
     `);
+    // Keep eligibility and ordering identical to the native claimNext query.
+    const nextDelivery = reader.prepare(`
+      SELECT m.envelope FROM xnet_delivery d
+      JOIN xnet_message m ON m.tenant_id = d.tenant_id AND m.id = d.message_id
+      WHERE d.tenant_id = @tenant AND d.endpoint_id = @inbox AND d.state = 'queued'
+        AND d.next_attempt_at <= @now AND m.expires_at > @now AND d.attempt_count < @maxAttempts
+      ORDER BY d.next_attempt_at, m.accepted_at, d.id LIMIT 1
+    `);
+    const receiveParams = ({ address, destination, receiveMessageType }) => ({
+      tenant: address._tenant_id, inbox: address._endpoint_id, peer: destination._endpoint_id, type: receiveMessageType,
+    });
 
     return {
-      canReceiveStanding({ address, destination, messageType }) {
-        return standingInbox.get({ tenant: address._tenant_id, inbox: address._endpoint_id,
-          peer: destination._endpoint_id, type: messageType }).allowed === 1;
+      hasStandingInbound: (route) => Boolean(inboundRoute.get(receiveParams(route))),
+      nextStandingEnvelope(route, now) {
+        const { tenant, inbox } = receiveParams(route);
+        const row = nextDelivery.get({ tenant, inbox, now, maxAttempts: XNET_LIMITS._max_attempts });
+        return row ? JSON.parse(row.envelope) : null;
       },
       snapshot(router) {
         const now = Date.now();

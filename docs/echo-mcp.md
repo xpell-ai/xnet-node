@@ -130,17 +130,22 @@ message remains in memory for the Router session.
 ### Standing messaging authorization
 
 The one-profile configuration uses the standing authorization described
-below. With multiple profiles, a private profile may explicitly set
-`_standing_grant_file` if it has exactly one configured peer. Only that
-profile exposes standing tools. Its grant file adds `_principal_id`,
-`_tenant_id`, and `_message_type` to the fields below. Use the verified
-principal, tenant, and exact configured peer route. Profiles without that
-setting keep per-message owner review.
+below. In a multi-profile configuration, a private profile sets
+`_standing_grant_file` and selects one of its reviewed peers with
+`_standing_peer: { "_name": "...", "_receive_message_type": "..." }`.
+The selected reviewed peer's route supplies the outbound type. The named
+peer must have an enabled route of the explicit inbound type to this inbox.
+A reciprocal grant file adds `_principal_id`, `_tenant_id`,
+`_send_message_type` and `_receive_message_type` to the fields below.
+The existing single-peer multi-profile format with `_message_type`
+continues to bind the same type in both directions.
 
-Standing claim and ACK require that the inbox admit only the grant's peer
-and message type. XNet's receive operation leases from the whole inbox, so
-an active route or pending message outside that scope requires the existing
-reviewed receive flow. Outbound standing send still uses its exact route.
+Only opted-in profiles advertise standing tools. The standing send schema
+accepts only the selected peer. Standing claim checks the next eligible
+delivery's source and inbound type before leasing. A different message at
+the front of the queue remains available to the reviewed flow. Standing ACK
+must match the exact standing claim and OAuth family. The reviewed tools
+and their recipients retain the existing per-message Action flow.
 
 The original send, claim and ACK tools continue to prepare a per-message
 Action. To enable standing messaging, an operator must configure
