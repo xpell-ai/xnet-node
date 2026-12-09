@@ -129,9 +129,18 @@ message remains in memory for the Router session.
 
 ### Standing messaging authorization
 
-The existing one-profile configuration continues to support the standing
-authorization described below. When multiple messaging profiles are enabled,
-Actions keep their per-message owner review.
+The one-profile configuration uses the standing authorization described
+below. With multiple profiles, a private profile may explicitly set
+`_standing_grant_file` if it has exactly one configured peer. Only that
+profile exposes standing tools. Its grant file adds `_principal_id`,
+`_tenant_id`, and `_message_type` to the fields below. Use the verified
+principal, tenant, and exact configured peer route. Profiles without that
+setting keep per-message owner review.
+
+Standing claim and ACK require that the inbox admit only the grant's peer
+and message type. XNet's receive operation leases from the whole inbox, so
+an active route or pending message outside that scope requires the existing
+reviewed receive flow. Outbound standing send still uses its exact route.
 
 The original send, claim and ACK tools continue to prepare a per-message
 Action. To enable standing messaging, an operator must configure

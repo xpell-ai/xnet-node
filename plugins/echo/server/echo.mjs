@@ -38,6 +38,7 @@ const multiProfileSchema = z.strictObject({
   _profiles: z.array(profileSchema.extend({
     _profile_id: z.uuid(),
     _display_name: actorId,
+    _standing_grant_file: z.string().min(1).optional(),
     _peers: z.array(z.strictObject({
       _name: z.string().min(1).max(64),
       _message_type: z.string().min(1).max(128),
@@ -53,10 +54,11 @@ class EchoModule extends XModule {
   #claim;
   #closed = false;
 
-  constructor(profile, route) {
+  constructor(profile, route, permitsStanding) {
     super({ _name: profile._profile_id ? `xnet-echo-${profile._profile_id}` : "xnet-echo" });
     this.profile = profile;
     this.route = route;
+    this.permitsStanding = permitsStanding;
     this.recipients = route.destinations.map(({ recipient }) => recipient);
     this.identity = profile._profile_id ? { id: profile._profile_id, name: profile._display_name } : undefined;
   }
@@ -164,6 +166,13 @@ class EchoModule extends XModule {
     }
   }
 
+  async #authorizeDispatch(action) {
+    if (action.grant.standing && this.profile._standing_grant_file
+      && !await this.permitsStanding(action.grant, action.operation)) {
+      throw new Error("An active standing messaging grant is required for dispatch");
+    }
+  }
+
   async _send(command) {
     const action = this.#confirmed(command);
     const recipient = this.route.destinations.find((entry) => entry.recipient === action.terms.recipient);
@@ -173,6 +182,8 @@ class EchoModule extends XModule {
       throw new Error("The approved peer route is no longer available");
     }
     const { destination, messageType } = recipient;
+    const session = await this.#connect();
+    await this.#authorizeDispatch(action);
     const accepted = await this.#call("submit", {
       message_type: messageType, destination,
       idempotency_key: action.grant.standing ? `echo-standing:${action.terms.message_key}` : action.action_id,
@@ -180,7 +191,7 @@ class EchoModule extends XModule {
         _mode: "inline", _content_type: "application/json", _schema_id: messageType,
         _data: { text: action.terms.text },
       },
-    });
+    }, session);
     assertXNetAcceptance(accepted);
     return { message_id: accepted._message_id };
   }
@@ -188,6 +199,7 @@ class EchoModule extends XModule {
   async _claim_inbox(command) {
     const action = this.#confirmed(command);
     const session = await this.#connect();
+    await this.#authorizeDispatch(action);
     const prior = this.currentClaim();
     if (prior) {
       if (action.grant.standing && !sameEchoGrant(prior.grant, action.grant)) {
@@ -202,12 +214,24 @@ class EchoModule extends XModule {
         registration_id: registration._id, owner_epoch: registration._owner_epoch,
       }, session)
       : await this.#call("register-endpoint", { address: this.route.address }, session);
+    await this.#authorizeDispatch(action);
     const dispatched = await this.#call("receive-next", {
       registration_id: this.#registration._id, request_key: action.action_id,
     }, session);
     if (dispatched._empty === true) return { empty: true };
     assertXNetDispatch(dispatched);
-    const messageId = dispatched._envelope._message_id;
+    const envelope = dispatched._envelope;
+    if (action.grant.standing && this.profile._standing_grant_file) {
+      const { address, destination, messageType } = this.route;
+      if (envelope._source._kind !== "endpoint" || envelope._tenant_id !== address._tenant_id
+        || envelope._source._address._tenant_id !== address._tenant_id
+        || envelope._source._address._endpoint_id !== destination._endpoint_id
+        || envelope._destination._tenant_id !== address._tenant_id
+        || envelope._destination._endpoint_id !== address._endpoint_id || envelope._message_type !== messageType) {
+        throw new Error("Inbound message is outside the standing grant");
+      }
+    }
+    const messageId = envelope._message_id;
     // Use the same target receipt for the same Echo delivery across claims and restarts.
     const digest = createHash("sha256").update(JSON.stringify([
       this.route.address._tenant_id, this.route.address._endpoint_id, messageId,
@@ -226,6 +250,7 @@ class EchoModule extends XModule {
       throw new Error("Echo claim changed or expired");
     }
     const dispatch = claim.dispatch;
+    await this.#authorizeDispatch(action);
     const status = await this.#call("ack-processed", {
       delivery_id: dispatch._delivery_id, message_id, attempt_id,
       registration_id: dispatch._registration_id, owner_epoch: dispatch._owner_epoch,
@@ -246,7 +271,7 @@ class EchoModule extends XModule {
   }
 }
 
-async function openIdentity(profile, route, settings, workFolder, standingPath) {
+async function openIdentity(profile, route, settings, workFolder, standingPath, canReceiveStanding) {
   const ledgerPath = join(workFolder, "xnet-echo-actions.sqlite");
   const ledgerFile = await open(ledgerPath, "a", 0o600);
   await ledgerFile.close();
@@ -255,15 +280,21 @@ async function openIdentity(profile, route, settings, workFolder, standingPath) 
     profile._user_id, profile._account_id, profile._client_id, profile._resource_url,
     profile._principal_id, route.address, route.recipient, route.destination, messageType,
   ]));
-  const module = new EchoModule(profile, route);
+  const module = new EchoModule(profile, route, permitsStanding);
   const requestGrant = new AsyncLocalStorage();
   let handler;
   let deciding;
+  const scopedPrincipal = profile._standing_grant_file ? profile._principal_id : undefined;
+
+  async function permitsStanding(grant, operation) {
+    return await permitsStandingGrant(standingPath, grant, route, operation, scopedPrincipal)
+      && (!scopedPrincipal || operation === "send" || canReceiveStanding(route));
+  }
 
   async function prepare(op, args, standing) {
     const grant = requestGrant.getStore();
     const proposal = await withEchoWriteGrant(profile, grant, async () => {
-      if (standing && !await permitsStandingGrant(standingPath, grant, route, op)) return null;
+      if (standing && !await permitsStanding(grant, op)) return null;
       const binding = standing ? { ...grant, standing: true } : grant;
       if (op === "ack-processed") {
         const claim = module.currentClaim();
@@ -293,7 +324,7 @@ async function openIdentity(profile, route, settings, workFolder, standingPath) 
       || (bound.standing === true) !== standing
       || (expectedApproval !== undefined && expectedApproval !== action.approval)) return null;
     deciding = withEchoWriteGrant(profile, grant, async () => {
-      if (standing && !await permitsStandingGrant(standingPath, grant, route, action.operation)) return null;
+      if (standing && !await permitsStanding(grant, action.operation)) return null;
       if (decision === "cancel") return actions.cancel(id, action.approval);
       return actions.confirm(id, action.approval, (approved) => module.executeApproved(approved, bound));
     });
@@ -320,7 +351,7 @@ async function openIdentity(profile, route, settings, workFolder, standingPath) 
         decide: (id, decision) => decide(id, decision, requestGrant.getStore()),
         ...(standingPath && {
           standing: {
-            permits: (op) => permitsStandingGrant(standingPath, requestGrant.getStore(), route, op),
+            permits: (op) => permitsStanding(requestGrant.getStore(), op),
             confirm: (id) => decide(id, "confirm", requestGrant.getStore(), { standing: true }),
           },
         }),
@@ -382,6 +413,9 @@ export async function createEcho({ configPath, router, workFolder }) {
     if (new Set(binding.destinations.map(({ recipient }) => recipient)).size !== requested.length) {
       throw new Error("Each messaging identity needs distinct configured peers");
     }
+    if (profile._standing_grant_file && binding.destinations.length !== 1) {
+      throw new Error("Standing messaging requires exactly one configured peer");
+    }
     return { ...binding, ...binding.destinations[0] };
   });
   if (bindings[0].endpointName !== "echo") {
@@ -402,9 +436,9 @@ export async function createEcho({ configPath, router, workFolder }) {
   const identities = [];
   try {
     for (const [index, profile] of profiles.entries()) {
-      // A legacy standing grant cannot claim from an inbox shared with another configured peer.
-      const standingPath = !multiple ? process.env.XNET_ECHO_STANDING_GRANT_FILE : undefined;
-      identities.push(await openIdentity(profile, bindings[index], settings, workFolder, standingPath));
+      const standingPath = multiple ? profile._standing_grant_file : process.env.XNET_ECHO_STANDING_GRANT_FILE;
+      identities.push(await openIdentity(profile, bindings[index], settings, workFolder, standingPath,
+        router.canReceiveStanding));
     }
   } catch (error) {
     await Promise.all(identities.map((identity) => identity.stop()));

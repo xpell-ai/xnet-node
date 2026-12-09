@@ -116,7 +116,33 @@ export function openAdminMailbox(mailbox) {
       ORDER BY m.accepted_at DESC, m.id DESC LIMIT 50
     `);
 
+    // receive-next leases from the whole inbox. Check both future routes and
+    // unprocessed rows left by earlier routes before authorizing a scoped receive.
+    const standingInbox = reader.prepare(`
+      SELECT NOT EXISTS (
+        SELECT 1 FROM xnet_route
+        WHERE tenant_id = @tenant AND endpoint_id = @inbox AND json_extract(definition, '$._enabled') = 1
+          AND (json_extract(definition, '$._source._kind') IS NOT 'endpoint'
+            OR json_extract(definition, '$._source._address._endpoint_id') IS NOT @peer
+            OR json_extract(definition, '$._source._address._tenant_id') IS NOT @tenant
+            OR message_type != @type)
+      ) AND NOT EXISTS (
+        SELECT 1 FROM xnet_delivery AS d
+        JOIN xnet_message AS m ON m.tenant_id = d.tenant_id AND m.id = d.message_id
+        WHERE d.tenant_id = @tenant AND d.endpoint_id = @inbox
+          AND d.state IN ('queued','leased','dispatched','retry_wait','uncertain')
+          AND (json_extract(m.envelope, '$._source._kind') IS NOT 'endpoint'
+            OR json_extract(m.envelope, '$._source._address._endpoint_id') IS NOT @peer
+            OR json_extract(m.envelope, '$._source._address._tenant_id') IS NOT @tenant
+            OR json_extract(m.envelope, '$._message_type') IS NOT @type)
+      ) AS allowed
+    `);
+
     return {
+      canReceiveStanding({ address, destination, messageType }) {
+        return standingInbox.get({ tenant: address._tenant_id, inbox: address._endpoint_id,
+          peer: destination._endpoint_id, type: messageType }).allowed === 1;
+      },
       snapshot(router) {
         const now = Date.now();
         return {

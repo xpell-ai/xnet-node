@@ -14,6 +14,11 @@ const schema = z.strictObject({
   _expires_at: z.number().int().positive(),
   _operations: z.array(operations).min(1).max(3),
 });
+const scopedSchema = schema.extend({
+  _principal_id: uuid,
+  _tenant_id: uuid,
+  _message_type: z.string().min(1),
+});
 const maxPolicyBytes = 2048;
 
 export function sameEchoGrant(left, right) {
@@ -21,7 +26,7 @@ export function sameEchoGrant(left, right) {
     && left.grant_id === right.grant_id && left.family_id === right.family_id);
 }
 
-export async function permitsStandingGrant(path, grant, route, operation) {
+export async function permitsStandingGrant(path, grant, route, operation, principalId) {
   if (!path || !grant) return false;
   try {
     const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -32,7 +37,11 @@ export async function permitsStandingGrant(path, grant, route, operation) {
       const bytes = Buffer.alloc(maxPolicyBytes + 1);
       const { bytesRead } = await file.read(bytes, 0, bytes.length, 0);
       if (bytesRead > maxPolicyBytes) return false;
-      const policy = schema.parse(JSON.parse(bytes.toString("utf8", 0, bytesRead)));
+        const policy = (principalId ? scopedSchema : schema).parse(JSON.parse(bytes.toString("utf8", 0, bytesRead)));
+      if (principalId && (policy._principal_id !== principalId || policy._tenant_id !== route.address._tenant_id
+        || policy._message_type !== route.messageType || route.destination._tenant_id !== policy._tenant_id)) {
+        return false;
+      }
       return policy._grant_id === grant.grant_id && policy._family_id === grant.family_id
         && policy._echo_endpoint_id === route.address._endpoint_id
         && policy._recipient_endpoint_id === route.destination._endpoint_id

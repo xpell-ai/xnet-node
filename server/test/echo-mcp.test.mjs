@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 import { hash_secret, sign_jwt, verify_jwt } from "@xpell/node";
+import { SQLiteXNetStore } from "@xpell/xnet/server";
 
 import { writeEchoFixture } from "./agents/echo-fixture.mjs";
 import { openAdmin, startRouter } from "./router-harness.mjs";
@@ -476,19 +477,22 @@ test("one MCP endpoint isolates two OAuth identities and keeps Echo's grant and 
     const scottyPrincipal = { _tenant_id: echoAddress._tenant_id, _principal_id: randomUUID() };
     const scottyToken = randomBytes(32).toString("hex");
     const replyType = "test.scotty.reply.v1";
+    const alternateAgentType = "test.agent-a.fixture.v1";
+    const testMessageType = "test.message.v1";
+    endpoints.find((entry) => entry._name === "agent-a")._accepted_message_types.push(alternateAgentType);
     endpoints.push({ ...echoEndpoint, _id: scottyId, _address: scottyAddress, _name: "scotty",
-      _accepted_message_types: [replyType] });
+      _accepted_message_types: [replyType, testMessageType] });
     grants.push({ ...oldGrant, ...scottyPrincipal, _source: scottySource, _receive_endpoint_ids: [scottyId] });
     const route = routes.find(({ _source }) => _source._address._endpoint_id === echoEndpoint._id);
-    routes.push(
-      { ...route, _id: randomUUID(), _source: scottySource, _destination: echoAddress },
-      { ...route, _id: randomUUID(), _message_type: replyType, _destination: scottyAddress },
-    );
+    const replyRoute = { ...route, _id: randomUUID(), _message_type: replyType, _destination: scottyAddress };
+    routes.push({ ...route, _id: randomUUID(), _source: scottySource, _destination: echoAddress }, replyRoute);
     config._credentials.push({ _principal: scottyPrincipal, _token: scottyToken, _expires_at: 4102444800000 });
     await writeFile(routerPath, JSON.stringify(config));
     const echoProfile = { ...echo, _profile_id: randomUUID(), _display_name: "Echo",
       _peers: [{ _name: "agent-a", _message_type: "test.message.v1" }, { _name: "scotty", _message_type: replyType }] };
+    const scopedPath = join(folder, "scotty-standing.json");
     const scottyProfile = { ...echo, _user_id: randomUUID(), _account_id: randomUUID(),
+      _standing_grant_file: scopedPath,
       _login_email: "scotty@example.invalid", _login_password_hash: hash_secret(scottyPassword),
       _principal_id: scottyPrincipal._principal_id, _router_token: scottyToken,
       _profile_id: randomUUID(), _display_name: "Scotty",
@@ -635,7 +639,15 @@ test("one MCP endpoint isolates two OAuth identities and keeps Echo's grant and 
       { id: echoProfile._profile_id, name: "Echo" });
     const catalog = (await rpc(scotty, "tools/list", {})).tools;
     assert.equal(catalog.find(({ name }) => name === "xnet_profile")._meta["openai/profile"], true);
-    assert.ok(!catalog.some(({ name }) => name.endsWith("_standing")));
+    const standingTools = catalog.filter(({ name }) => name.endsWith("_standing"));
+    assert.deepEqual(standingTools.map(({ name }) => name).sort(),
+      ["echo_ack_processed_standing", "echo_claim_inbox_standing", "echo_send_standing"]);
+    assert.deepEqual(standingTools.find(({ name }) => name === "echo_send_standing")
+      .inputSchema.properties.recipient.const, "echo");
+    assert.ok(standingTools.every(({ _meta, annotations }) => !_meta.ui && annotations.readOnlyHint === false));
+    const echoCatalog = (await rpc(oldEcho, "tools/list", {})).tools;
+    assert.ok(!echoCatalog.some(({ name }) => name.endsWith("_standing")));
+    assert.ok(echoCatalog.find(({ name }) => name === "echo_send")._meta.ui);
     assert.deepEqual(await good(oldEcho, "xnet_profile"), { id: echoProfile._profile_id, name: "Echo" });
     assert.deepEqual(await good(scotty, "xnet_profile"), { id: scottyProfile._profile_id, name: "Scotty" });
     assert.deepEqual((await good(oldEcho, "echo_list_agents")).agents, ["agent-a", "scotty"]);
@@ -645,7 +657,54 @@ test("one MCP endpoint isolates two OAuth identities and keeps Echo's grant and 
     const oldMessage = await confirm(oldEcho, oldAction);
     assert.ok((await call(scotty, "echo_delivery_status", { message_id: oldMessage.message_id })).isError);
 
-    const sent = await confirm(scotty, await good(scotty, "echo_send", { recipient: "echo", text: "Scotty onboarding probe" }));
+    const scottyGrant = independent.claims;
+    const policy = {
+      _grant_id: scottyGrant.grant_id, _family_id: scottyGrant.family_id,
+      _principal_id: scottyPrincipal._principal_id, _tenant_id: scottyAddress._tenant_id,
+      _echo_endpoint_id: scottyId, _recipient_endpoint_id: echoAddress._endpoint_id,
+      _message_type: "test.message.v1",
+      _expires_at: Date.now() + 60_000, _operations: ["send", "claim-inbox", "ack-processed"],
+    };
+    const setPolicy = (overrides = {}) => writeFile(scopedPath, JSON.stringify({ ...policy, ...overrides }), { mode: 0o600 });
+    const sendArgs = { recipient: "echo", text: "Scotty onboarding probe", message_key: randomUUID() };
+    const denyStandingSend = async (token = scotty, args = sendArgs) => {
+      const denial = await call(token, "echo_send_standing", args);
+      assert.ok(denial.isError || denial.error || denial.status >= 400, "Expected standing send to be denied");
+    };
+    const admin = await openAdmin(t, router.viewerOrigin);
+    const before = (await admin.snapshot())._messages.length;
+    await denyStandingSend();
+    const stale = await good(scotty, "echo_send", { recipient: "echo", text: "Existing reviewed proposal" });
+
+    for (const override of [
+      { _grant_id: randomBytes(16).toString("base64url") },
+      { _family_id: randomBytes(16).toString("base64url") },
+      { _principal_id: echo._principal_id },
+      { _tenant_id: randomUUID() },
+      { _echo_endpoint_id: echoAddress._endpoint_id },
+      { _recipient_endpoint_id: randomUUID() },
+      { _message_type: replyType },
+      { _operations: ["claim-inbox", "ack-processed"] },
+      { _operations: ["delivery-status"] },
+      { _expires_at: Date.now() - 1 },
+    ]) {
+      await setPolicy(override);
+      await denyStandingSend();
+    }
+    await setPolicy();
+    const otherFamily = await authorize(scottyProfile, scottyPassword);
+    assert.notEqual(otherFamily.claims.family_id, policy._family_id);
+    await denyStandingSend(otherFamily.access_token);
+    await denyStandingSend(oldEcho);
+    await denyStandingSend(scotty, { ...sendArgs, recipient: "agent-a" });
+    await denyStandingSend(scotty, { ...sendArgs, action_id: stale.action_id });
+    assert.equal((await admin.snapshot())._messages.length, before);
+    const sent = await good(scotty, "echo_send_standing", sendArgs);
+    assert.deepEqual(await good(scotty, "echo_send_standing", sendArgs), sent);
+    assert.equal((await admin.snapshot())._messages.length, before + 1);
+    await unlink(scopedPath);
+    await denyStandingSend();
+    assert.equal((await admin.snapshot())._messages.length, before + 1);
     assert.deepEqual(await good(scotty, "echo_read_inbox"), { messages: [] });
     const claim = await confirm(oldEcho, await good(oldEcho, "echo_claim_inbox"));
     assert.equal(claim.message_id, sent.message_id);
@@ -654,10 +713,41 @@ test("one MCP endpoint isolates two OAuth identities and keeps Echo's grant and 
     const ack = await confirm(oldEcho, await good(oldEcho, "echo_ack_processed", { message_id: sent.message_id }));
     assert.equal(ack.delivery_state, "processed");
     const reply = await confirm(oldEcho, await good(oldEcho, "echo_send", { recipient: "scotty", text: "Echo reply" }));
+    await setPolicy();
+    assert.ok((await call(scotty, "echo_claim_inbox_standing")).isError);
+    assert.equal((await good(scotty, "echo_delivery_status", { message_id: reply.message_id })).delivery_state, "queued");
     assert.equal((await confirm(scotty, await good(scotty, "echo_claim_inbox"))).message_id, reply.message_id);
+    assert.ok((await call(scotty, "echo_ack_processed_standing", { message_id: reply.message_id })).isError);
     assert.equal((await good(scotty, "echo_read_inbox")).messages[0].text, "Echo reply");
     assert.equal((await confirm(scotty, await good(scotty, "echo_ack_processed",
       { message_id: reply.message_id }))).delivery_state, "processed");
+
+    // Exercise scoped receive as well, using only the disposable fixture's native route API.
+    await router.stop();
+    const store = new SQLiteXNetStore({ _db_path: join(folder, "xnet-mailbox.sqlite"),
+      _claim_key: Buffer.from(config._claim_key, "hex") });
+    store.open();
+    try {
+      store.setRouteBinding({ ...route, _message_type: alternateAgentType, _version: route._version + 1 }, route._version);
+      store.setRouteBinding({ ...replyRoute, _message_type: testMessageType,
+        _version: replyRoute._version + 1 }, replyRoute._version);
+    } finally {
+      store.close();
+    }
+    config._provisioning.routes = routes.map((entry) => entry === route ? { ...entry, _message_type: alternateAgentType }
+      : entry === replyRoute ? { ...entry, _message_type: testMessageType } : entry);
+    echoProfile._peers = [{ _name: "agent-a", _message_type: alternateAgentType },
+      { _name: "scotty", _message_type: testMessageType }];
+    await writeFile(routerPath, JSON.stringify(config));
+    await writeFile(profilePath, JSON.stringify({ _profiles: [echoProfile, scottyProfile] }));
+    router = await startRouter(t, folder, env);
+    assert.equal((await good(scotty, "echo_delivery_status", { message_id: sent.message_id })).receipt_id, ack.receipt_id);
+    const scopedReply = await confirm(oldEcho, await good(oldEcho, "echo_send", { recipient: "scotty", text: "Scoped reply" }));
+    const scopedClaim = await good(scotty, "echo_claim_inbox_standing");
+    assert.equal(scopedClaim.message_id, scopedReply.message_id);
+    assert.equal((await good(scotty, "echo_read_inbox")).messages[0].text, "Scoped reply");
+    const scopedAck = await good(scotty, "echo_ack_processed_standing", { message_id: scopedReply.message_id });
+    assert.equal(scopedAck.delivery_state, "processed");
 
     const claims = verify_jwt(scotty, { _secret: jwtSecret, _issuer: echo._issuer_url });
     const mixedAccount = sign_jwt({ ...claims, _account_id: echo._account_id },
@@ -677,6 +767,7 @@ test("one MCP endpoint isolates two OAuth identities and keeps Echo's grant and 
     });
     assert.equal(revoked.status, 200);
     assert.equal((await call(rotation.access_token, "xnet_profile")).status, 401);
+    assert.equal((await call(rotation.access_token, "echo_send_standing", sendArgs)).status, 401);
     assert.equal((await good(oldEcho, "xnet_profile")).id, echoProfile._profile_id);
   } finally {
     await router?.stop();
