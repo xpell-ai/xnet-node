@@ -650,14 +650,15 @@ test("one MCP endpoint isolates two OAuth identities and keeps Echo's grant and 
     const standingTools = catalog.filter(({ name }) => name.endsWith("_standing"));
     assert.deepEqual(standingTools.map(({ name }) => name).sort(),
       ["echo_ack_processed_standing", "echo_claim_inbox_standing", "echo_send_standing"]);
-    assert.deepEqual(standingTools.find(({ name }) => name === "echo_send_standing")
-      .inputSchema.properties.recipient.const, "echo");
+    const scottyStandingSend = standingTools.find(({ name }) => name === "echo_send_standing");
+    assert.deepEqual(scottyStandingSend.inputSchema.properties.recipient,
+      { type: "string", minLength: 1, maxLength: 64 });
     assert.ok(standingTools.every(({ _meta, annotations }) => !_meta.ui && annotations.readOnlyHint === false));
     const echoCatalog = (await rpc(oldEcho, "tools/list", {})).tools;
     assert.deepEqual(echoCatalog.filter(({ name }) => name.endsWith("_standing")).map(({ name }) => name).sort(),
       standingTools.map(({ name }) => name).sort());
     const echoStandingSend = echoCatalog.find(({ name }) => name === "echo_send_standing");
-    assert.equal(echoStandingSend.inputSchema.properties.recipient.const, "scotty");
+    assert.deepEqual(echoStandingSend.inputSchema, scottyStandingSend.inputSchema);
     const echoReviewedSend = echoCatalog.find(({ name }) => name === "echo_send");
     assert.deepEqual(echoReviewedSend.inputSchema.properties.recipient.enum, ["agent-a", "scotty"]);
     assert.ok(echoReviewedSend._meta.ui);
@@ -693,6 +694,15 @@ test("one MCP endpoint isolates two OAuth identities and keeps Echo's grant and 
     const before = (await admin.snapshot())._messages.length;
     await denyStandingSend();
     const stale = await good(scotty, "echo_send", { recipient: "echo", text: "Existing reviewed proposal" });
+    function actionCount() {
+      const ledger = new Database(join(folder, "xnet-echo-actions.sqlite"), { readonly: true, fileMustExist: true });
+      try {
+        return ledger.prepare("SELECT count(*) AS count FROM echo_action").get().count;
+      } finally {
+        ledger.close();
+      }
+    }
+    const beforeDenials = actionCount();
 
     for (const override of [
       { _grant_id: randomBytes(16).toString("base64url") },
@@ -714,9 +724,15 @@ test("one MCP endpoint isolates two OAuth identities and keeps Echo's grant and 
     const otherFamily = await authorize(scottyProfile, scottyPassword);
     assert.notEqual(otherFamily.claims.family_id, policy._family_id);
     await denyStandingSend(otherFamily.access_token);
-    await denyStandingSend(oldEcho);
-    await denyStandingSend(scotty, { ...sendArgs, recipient: "agent-a" });
+    await denyStandingSend(switchedBack.access_token, { ...sendArgs, recipient: "scotty" });
+    for (const [token, recipients] of [
+      [oldEcho, ["", "x".repeat(65), "echo", "agent-a"]],
+      [scotty, ["", "x".repeat(65), "scotty", "agent-a"]],
+    ]) {
+      for (const recipient of recipients) await denyStandingSend(token, { ...sendArgs, recipient });
+    }
     await denyStandingSend(scotty, { ...sendArgs, action_id: stale.action_id });
+    assert.equal(actionCount(), beforeDenials);
     assert.equal((await admin.snapshot())._messages.length, before);
 
     const mailboxPath = join(folder, "xnet-mailbox.sqlite");
