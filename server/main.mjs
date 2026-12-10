@@ -98,7 +98,7 @@ try {
     _port: port,
     _web_settings: { "enable-ssl": false, "enable-wormhole": false },
     _xdb: { _type: "fs" },
-    _modules: [...(router?.modules ?? []), new XNetAdminModule(() => router?.snapshot()), ...(echo ? [echo.module] : [])],
+    _modules: [...(router?.modules ?? []), new XNetAdminModule(() => router?.snapshot()), ...(echo?.modules ?? [])],
     _routes: echo ? [echo.routes] : [],
   });
 

@@ -10,7 +10,11 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
-import { sign_jwt, verify_jwt } from "@xpell/node";
+import { hash_secret, sign_jwt, verify_jwt } from "@xpell/node";
+import { SQLiteXNetStore } from "@xpell/xnet/server";
+import Database from "better-sqlite3";
+
+import { RouterMailbox } from "../../plugins/router/server/admin.mjs";
 
 import { writeEchoFixture } from "./agents/echo-fixture.mjs";
 import { openAdmin, startRouter } from "./router-harness.mjs";
@@ -452,5 +456,399 @@ test("Echo XMCP isolates identity and prepares owner Actions for the durable CLI
     } finally {
       await rm(workFolder, { recursive: true, force: true });
     }
+  }
+});
+
+test("one MCP endpoint isolates two OAuth identities and keeps Echo's grant and pending Action", { timeout: 60_000 }, async (t) => {
+  const folder = await mkdtemp(join(tmpdir(), "xnet-identities-"));
+  let router;
+  try {
+    const origin = await openClientMetadata(t);
+    const client = origin + "/client.json";
+    const redirect = origin + "/callback";
+    const echoPassword = randomBytes(24).toString("hex");
+    const scottyPassword = randomBytes(24).toString("hex");
+    const { profile: echo, profilePath, routerPath } = await writeEchoFixture(folder, origin, client, echoPassword);
+    const config = JSON.parse(await readFile(routerPath, "utf8"));
+    const { endpoints, grants, routes } = config._provisioning;
+    const oldGrant = grants.find(({ _principal_id }) => _principal_id === echo._principal_id);
+    const echoAddress = oldGrant._source._address;
+    const echoEndpoint = endpoints.find(({ _id }) => _id === echoAddress._endpoint_id);
+    const scottyId = randomUUID();
+    const scottyAddress = { _tenant_id: echoAddress._tenant_id, _endpoint_id: scottyId };
+    const scottySource = { _kind: "endpoint", _address: scottyAddress };
+    const scottyPrincipal = { _tenant_id: echoAddress._tenant_id, _principal_id: randomUUID() };
+    const scottyToken = randomBytes(32).toString("hex");
+    const replyType = "test.scotty.reply.v1";
+    const wrongType = "test.other-scope.v1";
+    const testMessageType = "test.message.v1";
+    echoEndpoint._accepted_message_types.push(wrongType);
+    endpoints.push({ ...echoEndpoint, _id: scottyId, _address: scottyAddress, _name: "scotty",
+      _accepted_message_types: [replyType] });
+    grants.push({ ...oldGrant, ...scottyPrincipal, _source: scottySource, _receive_endpoint_ids: [scottyId] });
+    const route = routes.find(({ _source }) => _source._address._endpoint_id === echoEndpoint._id);
+    const replyRoute = { ...route, _id: randomUUID(), _message_type: replyType, _destination: scottyAddress };
+    const scottyRoute = { ...route, _id: randomUUID(), _source: scottySource, _destination: echoAddress };
+    routes.push(scottyRoute, { ...scottyRoute, _id: randomUUID(), _message_type: wrongType }, replyRoute);
+    config._credentials.push({ _principal: scottyPrincipal, _token: scottyToken, _expires_at: 4102444800000 });
+    await writeFile(routerPath, JSON.stringify(config));
+    const echoStandingPath = join(folder, "echo-standing.json");
+    const echoProfile = { ...echo, _profile_id: randomUUID(), _display_name: "Echo",
+      _standing_grant_file: echoStandingPath,
+      _standing_peer: { _name: "scotty", _receive_message_type: testMessageType },
+      _peers: [{ _name: "agent-a", _message_type: testMessageType }, { _name: "scotty", _message_type: replyType }] };
+    const scopedPath = join(folder, "scotty-standing.json");
+    const scottyProfile = { ...echo, _user_id: randomUUID(), _account_id: randomUUID(),
+      _standing_grant_file: scopedPath,
+      _standing_peer: { _name: "echo", _receive_message_type: replyType },
+      _login_email: "scotty@example.invalid", _login_password_hash: hash_secret(scottyPassword),
+      _principal_id: scottyPrincipal._principal_id, _router_token: scottyToken,
+      _profile_id: randomUUID(), _display_name: "Scotty",
+      _peers: [{ _name: "echo", _message_type: "test.message.v1" }] };
+    const jwtSecret = randomBytes(32).toString("hex");
+    const env = { XNET_ROUTER_CONFIG: routerPath, XNET_ECHO_CONFIG: profilePath,
+      XNET_ECHO_OPERATOR_TOKEN: randomBytes(32).toString("hex"), XAUTH_JWT_SECRET: jwtSecret };
+    const proxy = { "X-Forwarded-Host": new URL(origin).host, "X-Forwarded-Proto": "http" };
+    const browser = { ...proxy, Origin: origin };
+    const scope = "xpell:read xpell:write";
+
+    async function authorize(profile, password, accepted = true, switchFrom) {
+      const verifier = randomBytes(32).toString("base64url");
+      const state = randomBytes(16).toString("hex");
+      const params = new URLSearchParams({ response_type: "code", client_id: client, redirect_uri: redirect,
+        code_challenge: createHash("sha256").update(verifier).digest("base64url"), code_challenge_method: "S256",
+        resource: echo._resource_url, scope, state });
+      const form = await fetch(router.viewerOrigin + "/xnet/oauth/authorize?" + params, {
+        headers: { ...proxy, ...(switchFrom && { Cookie: switchFrom.cookie }) },
+      });
+      assert.equal(form.status, 200);
+      const html = await form.text();
+      const pendingId = (page) => page.match(/name="request_id" value="([^"]+)"/)?.[1];
+      const requestId = pendingId(html);
+      assert.ok(requestId);
+      const consent = (action, headers) => fetch(router.viewerOrigin + "/xnet/oauth/authorize/consent", {
+        method: "POST", headers, redirect: "manual",
+        body: new URLSearchParams({
+          request_id: requestId, action,
+          // These must never select the identity or replace the pending authorization.
+          user_id: "untrusted", account_id: "untrusted", scope: "untrusted",
+          state: "untrusted", client_id: "https://untrusted.invalid/client.json",
+          redirect_uri: "https://untrusted.invalid/callback", resource: "https://untrusted.invalid/mcp",
+          issuer: "https://untrusted.invalid", code_challenge: "untrusted",
+        }),
+      });
+      async function rejectsOldConsent() {
+        const stale = await consent("authorize", { ...browser, Cookie: switchFrom.cookie });
+        assert.equal(stale.status, 200);
+        assert.ok(!stale.headers.has("location"));
+        const page = await stale.text();
+        assert.ok(page.includes("Sign in to Xpell"));
+        assert.equal(pendingId(page), requestId);
+      }
+      if (switchFrom) {
+        assert.ok(html.includes("Use another account"));
+        assert.ok(html.includes(`<div class="xoauth-value">${switchFrom.name}</div>`));
+        assert.equal((await consent("switch_account", { ...proxy, Cookie: switchFrom.cookie })).status, 403);
+        const switched = await consent("switch_account", { ...browser, Cookie: switchFrom.cookie });
+        assert.equal(switched.status, 200);
+        assert.match(switched.headers.get("set-cookie"), /^xnet_oauth_session=; Path=\/xnet\/oauth;/);
+        const page = await switched.text();
+        assert.ok(page.includes("Sign in to Xpell"));
+        assert.equal(pendingId(page), requestId);
+        await rejectsOldConsent();
+      }
+      const login = await fetch(router.viewerOrigin + "/xnet/oauth/login", {
+        method: "POST", headers: browser, body: new URLSearchParams({
+          request_id: requestId, email: profile._login_email, password,
+        }),
+      });
+      assert.equal(login.status, accepted ? 200 : 400);
+      if (!accepted) {
+        assert.equal(login.headers.get("set-cookie"), null);
+        return;
+      }
+      const cookie = login.headers.get("set-cookie")?.split(";")[0];
+      assert.ok(cookie?.startsWith("xnet_oauth_session="));
+      const loginPage = await login.text();
+      if (switchFrom) {
+        assert.notEqual(cookie, switchFrom.cookie);
+        assert.ok(loginPage.includes(`<div class="xoauth-value">${profile._display_name}</div>`));
+        assert.equal(pendingId(loginPage), requestId);
+        await rejectsOldConsent();
+      }
+      const authorized = await consent("authorize", { ...browser, Cookie: cookie });
+      assert.equal(authorized.status, 302);
+      const callback = new URL(authorized.headers.get("location"));
+      assert.equal(callback.origin + callback.pathname, redirect);
+      assert.equal(callback.searchParams.get("iss"), echo._issuer_url);
+      assert.equal(callback.searchParams.get("state"), state);
+      const token = await fetch(router.viewerOrigin + "/xnet/oauth/token", {
+        method: "POST", headers: proxy, body: new URLSearchParams({
+          grant_type: "authorization_code", code: callback.searchParams.get("code"), code_verifier: verifier,
+          client_id: client, redirect_uri: redirect, resource: echo._resource_url,
+        }),
+      });
+      assert.equal(token.status, 200);
+      const result = await token.json();
+      const claims = verify_jwt(result.access_token, { _secret: jwtSecret, _issuer: echo._issuer_url });
+      assert.equal(claims.sub, profile._user_id);
+      assert.equal(claims._account_id, profile._account_id);
+      assert.equal(claims.client_id, client);
+      assert.equal(claims.aud, echo._resource_url);
+      assert.equal(claims.scope, scope);
+      assert.ok(claims.grant_id && claims.family_id);
+      return { ...result, cookie, claims };
+    }
+
+    async function rpc(access, method, params) {
+      const response = await fetch(router.viewerOrigin + "/xnet-mcp", {
+        method: "POST", headers: { ...proxy, "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream", ...(access && { Authorization: "Bearer " + access }) },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      });
+      if (!response.ok) return { status: response.status };
+      const body = await response.text();
+      const frame = JSON.parse(body.match(/^data:\s*(.*)$/m)?.[1] ?? body);
+      return frame.result ?? frame;
+    }
+    const call = (token, name, args = {}) => rpc(token, "tools/call", { name, arguments: args });
+    async function good(token, name, args) {
+      const out = await call(token, name, args);
+      assert.ok(out.structuredContent && !out.isError, JSON.stringify(out));
+      return out.structuredContent;
+    }
+    async function confirm(token, proposal) {
+      const action = await good(token, "echo_confirm_action", { action_id: proposal.action_id });
+      assert.equal(action.status, "executed");
+      return action.result;
+    }
+
+    router = await startRouter(t, folder, env);
+    const existing = await authorize(echo, echoPassword);
+    const oldEcho = existing.access_token;
+    const oldAction = await good(oldEcho, "echo_send", { recipient: "agent-a", text: "Existing pending Action" });
+    await router.stop();
+    await writeFile(profilePath, JSON.stringify({ _profiles: [echoProfile, scottyProfile] }));
+    router = await startRouter(t, folder, env);
+
+    assert.equal((await rpc("", "tools/list", {})).status, 401);
+    await authorize(scottyProfile, echoPassword, false);
+    const independent = await authorize(scottyProfile, scottyPassword, true, {
+      cookie: existing.cookie, name: "Echo",
+    });
+    const scotty = independent.access_token;
+    const switchedBack = await authorize(echoProfile, echoPassword, true, {
+      cookie: independent.cookie, name: "Scotty",
+    });
+    assert.equal(switchedBack.claims.sub, existing.claims.sub);
+    assert.notEqual(switchedBack.claims.family_id, existing.claims.family_id);
+    assert.notEqual(independent.claims.family_id, switchedBack.claims.family_id);
+    assert.deepEqual(await good(switchedBack.access_token, "xnet_profile"),
+      { id: echoProfile._profile_id, name: "Echo" });
+    const catalog = (await rpc(scotty, "tools/list", {})).tools;
+    assert.equal(catalog.find(({ name }) => name === "xnet_profile")._meta["openai/profile"], true);
+    const standingTools = catalog.filter(({ name }) => name.endsWith("_standing"));
+    assert.deepEqual(standingTools.map(({ name }) => name).sort(),
+      ["echo_ack_processed_standing", "echo_claim_inbox_standing", "echo_send_standing"]);
+    assert.deepEqual(standingTools.find(({ name }) => name === "echo_send_standing")
+      .inputSchema.properties.recipient.const, "echo");
+    assert.ok(standingTools.every(({ _meta, annotations }) => !_meta.ui && annotations.readOnlyHint === false));
+    const echoCatalog = (await rpc(oldEcho, "tools/list", {})).tools;
+    assert.deepEqual(echoCatalog.filter(({ name }) => name.endsWith("_standing")).map(({ name }) => name).sort(),
+      standingTools.map(({ name }) => name).sort());
+    const echoStandingSend = echoCatalog.find(({ name }) => name === "echo_send_standing");
+    assert.equal(echoStandingSend.inputSchema.properties.recipient.const, "scotty");
+    const echoReviewedSend = echoCatalog.find(({ name }) => name === "echo_send");
+    assert.deepEqual(echoReviewedSend.inputSchema.properties.recipient.enum, ["agent-a", "scotty"]);
+    assert.ok(echoReviewedSend._meta.ui);
+    assert.deepEqual(await good(oldEcho, "xnet_profile"), { id: echoProfile._profile_id, name: "Echo" });
+    assert.deepEqual(await good(scotty, "xnet_profile"), { id: scottyProfile._profile_id, name: "Scotty" });
+    assert.deepEqual((await good(oldEcho, "echo_list_agents")).agents, ["agent-a", "scotty"]);
+    assert.deepEqual((await good(scotty, "echo_list_agents")).agents, ["echo"]);
+    assert.ok(!(await call(scotty, "echo_send", { recipient: "agent-a", text: "outside the configured route" })).structuredContent);
+    assert.ok((await call(scotty, "echo_confirm_action", { action_id: oldAction.action_id })).isError);
+    const oldMessage = await confirm(oldEcho, oldAction);
+    assert.ok((await call(scotty, "echo_delivery_status", { message_id: oldMessage.message_id })).isError);
+
+    const scottyGrant = independent.claims;
+    const policy = {
+      _grant_id: scottyGrant.grant_id, _family_id: scottyGrant.family_id,
+      _principal_id: scottyPrincipal._principal_id, _tenant_id: scottyAddress._tenant_id,
+      _echo_endpoint_id: scottyId, _recipient_endpoint_id: echoAddress._endpoint_id,
+      _send_message_type: testMessageType, _receive_message_type: replyType,
+      _expires_at: Date.now() + 7 * 24 * 60 * 60_000, _operations: ["send", "claim-inbox", "ack-processed"],
+    };
+    const echoPolicy = { ...policy, _grant_id: existing.claims.grant_id, _family_id: existing.claims.family_id,
+      _principal_id: echo._principal_id, _echo_endpoint_id: echoAddress._endpoint_id, _recipient_endpoint_id: scottyId,
+      _send_message_type: replyType, _receive_message_type: testMessageType };
+    const writePolicy = (path, value) => writeFile(path, JSON.stringify(value), { mode: 0o600 });
+    const setPolicy = (overrides = {}) => writePolicy(scopedPath, { ...policy, ...overrides });
+    await writePolicy(echoStandingPath, echoPolicy);
+    const sendArgs = { recipient: "echo", text: "Scotty onboarding probe", message_key: randomUUID() };
+    const denyStandingSend = async (token = scotty, args = sendArgs) => {
+      const denial = await call(token, "echo_send_standing", args);
+      assert.ok(denial.isError || denial.error || denial.status >= 400, "Expected standing send to be denied");
+    };
+    const admin = await openAdmin(t, router.viewerOrigin);
+    const before = (await admin.snapshot())._messages.length;
+    await denyStandingSend();
+    const stale = await good(scotty, "echo_send", { recipient: "echo", text: "Existing reviewed proposal" });
+
+    for (const override of [
+      { _grant_id: randomBytes(16).toString("base64url") },
+      { _family_id: randomBytes(16).toString("base64url") },
+      { _principal_id: echo._principal_id },
+      { _tenant_id: randomUUID() },
+      { _echo_endpoint_id: echoAddress._endpoint_id },
+      { _recipient_endpoint_id: randomUUID() },
+      { _send_message_type: replyType },
+      { _receive_message_type: testMessageType },
+      { _operations: ["claim-inbox", "ack-processed"] },
+      { _operations: ["delivery-status"] },
+      { _expires_at: Date.now() - 1 },
+    ]) {
+      await setPolicy(override);
+      await denyStandingSend();
+    }
+    await setPolicy();
+    const otherFamily = await authorize(scottyProfile, scottyPassword);
+    assert.notEqual(otherFamily.claims.family_id, policy._family_id);
+    await denyStandingSend(otherFamily.access_token);
+    await denyStandingSend(oldEcho);
+    await denyStandingSend(scotty, { ...sendArgs, recipient: "agent-a" });
+    await denyStandingSend(scotty, { ...sendArgs, action_id: stale.action_id });
+    assert.equal((await admin.snapshot())._messages.length, before);
+
+    const mailboxPath = join(folder, "xnet-mailbox.sqlite");
+    const storeOptions = { _db_path: mailboxPath, _claim_key: Buffer.from(config._claim_key, "hex") };
+    const echoPrincipal = { _tenant_id: echoAddress._tenant_id, _principal_id: echo._principal_id };
+    const agentPrincipal = grants.find((entry) => entry._source?._address?._endpoint_id === route._destination._endpoint_id);
+    const mailbox = new RouterMailbox(storeOptions);
+    mailbox.open();
+    let wrongPeer, wrongMessageType;
+    try {
+      const enqueue = (principal, type) => mailbox.accept(principal, {
+        message_type: type, destination: echoAddress, idempotency_key: randomUUID(),
+        payload: { _mode: "inline", _content_type: "application/json", _schema_id: type, _data: { text: "Reviewed only" } },
+      })._message_id;
+      wrongPeer = enqueue(agentPrincipal, testMessageType);
+      const registration = mailbox.registerEndpoint(echoPrincipal, echoAddress);
+      const context = { actionId: randomUUID(), principalId: echo._principal_id,
+        tenantId: echoAddress._tenant_id, registrationId: registration._id };
+      let checks = 0;
+      // Simulate a denial inside the native transaction, after creating the
+      // attempt but before committing the lease. The whole attempt must roll back.
+      await assert.rejects(mailbox.withStandingClaim({ ...context, authorize: () => ++checks === 1 },
+        (key) => mailbox.claimNext(echoPrincipal, registration._id, key)), { _code: "E_XNET_FORBIDDEN" });
+      assert.equal(checks, 2);
+      assert.throws(() => mailbox.claimNext(echoPrincipal, registration._id, "echo-standing-claim:" + context.actionId),
+        { _code: "E_XNET_FORBIDDEN" });
+      mailbox.unregisterEndpoint(echoPrincipal, registration._id, registration._owner_epoch);
+    } finally {
+      mailbox.close();
+    }
+    const reader = new Database(mailboxPath, { readonly: true, fileMustExist: true });
+    const delivery = reader.prepare("SELECT state, attempt_count FROM xnet_delivery WHERE message_id = ?");
+    try {
+      const denyClaim = async (access, messageId) => {
+        assert.ok((await call(access, "echo_claim_inbox_standing")).isError);
+        assert.deepEqual(delivery.get(messageId), { state: "queued", attempt_count: 0 });
+      };
+      await denyClaim(oldEcho, wrongPeer);
+      assert.equal((await confirm(oldEcho, await good(oldEcho, "echo_claim_inbox"))).message_id, wrongPeer);
+      await confirm(oldEcho, await good(oldEcho, "echo_ack_processed", { message_id: wrongPeer }));
+      const standalone = new SQLiteXNetStore(storeOptions);
+      standalone.open();
+      try {
+        wrongMessageType = standalone.accept(scottyPrincipal, {
+          message_type: wrongType, destination: echoAddress, idempotency_key: randomUUID(),
+          payload: { _mode: "inline", _content_type: "application/json", _schema_id: wrongType, _data: { text: "Wrong type" } },
+        })._message_id;
+      } finally {
+        standalone.close();
+      }
+      await denyClaim(oldEcho, wrongMessageType);
+      assert.equal((await confirm(oldEcho, await good(oldEcho, "echo_claim_inbox"))).message_id, wrongMessageType);
+      await confirm(oldEcho, await good(oldEcho, "echo_ack_processed", { message_id: wrongMessageType }));
+    } finally {
+      reader.close();
+    }
+    const previousMessages = (await admin.snapshot())._messages.length;
+    const sent = await good(scotty, "echo_send_standing", sendArgs);
+    assert.deepEqual(await good(scotty, "echo_send_standing", sendArgs), sent);
+    assert.equal((await admin.snapshot())._messages.length, previousMessages + 1);
+    await unlink(scopedPath);
+    await denyStandingSend();
+    assert.equal((await admin.snapshot())._messages.length, previousMessages + 1);
+    assert.deepEqual(await good(scotty, "echo_read_inbox"), { messages: [] });
+    assert.ok((await call(switchedBack.access_token, "echo_claim_inbox_standing")).isError);
+    assert.ok((await call(oldEcho, "echo_send_standing", {
+      recipient: "agent-a", text: "Reviewed only", message_key: randomUUID(),
+    })).isError);
+    const claim = await good(oldEcho, "echo_claim_inbox_standing");
+    assert.equal(claim.message_id, sent.message_id);
+    assert.deepEqual((await good(oldEcho, "echo_read_inbox")).messages,
+      [{ message_id: sent.message_id, sender: "scotty", text: "Scotty onboarding probe" }]);
+    assert.ok((await call(oldEcho, "echo_ack_processed_standing", { message_id: randomUUID() })).isError);
+    await unlink(echoStandingPath);
+    assert.ok((await call(oldEcho, "echo_ack_processed_standing", { message_id: sent.message_id })).isError);
+    await writePolicy(echoStandingPath, echoPolicy);
+    const ack = await good(oldEcho, "echo_ack_processed_standing", { message_id: sent.message_id });
+    assert.equal(ack.delivery_state, "processed");
+    const scopedReply = await good(oldEcho, "echo_send_standing", {
+      recipient: "scotty", text: "Scoped reply", message_key: randomUUID(),
+    });
+    const scottyReader = new Database(mailboxPath, { readonly: true, fileMustExist: true });
+    try {
+      const next = scottyReader.prepare("SELECT state, attempt_count FROM xnet_delivery WHERE message_id = ?");
+      for (const override of [{ _family_id: echoPolicy._family_id }, { _tenant_id: randomUUID() },
+        { _receive_message_type: testMessageType }, { _expires_at: Date.now() - 1 }]) {
+        await setPolicy(override);
+        assert.ok((await call(scotty, "echo_claim_inbox_standing")).isError);
+        assert.deepEqual(next.get(scopedReply.message_id), { state: "queued", attempt_count: 0 });
+      }
+      await unlink(scopedPath);
+      assert.ok((await call(scotty, "echo_claim_inbox_standing")).isError);
+      assert.deepEqual(next.get(scopedReply.message_id), { state: "queued", attempt_count: 0 });
+    } finally {
+      scottyReader.close();
+    }
+    await setPolicy();
+    const scopedClaim = await good(scotty, "echo_claim_inbox_standing");
+    assert.equal(scopedClaim.message_id, scopedReply.message_id);
+    assert.equal((await good(scotty, "echo_read_inbox")).messages[0].text, "Scoped reply");
+    const scopedAck = await good(scotty, "echo_ack_processed_standing", { message_id: scopedReply.message_id });
+    assert.equal(scopedAck.delivery_state, "processed");
+
+    await router.stop();
+    router = await startRouter(t, folder, env);
+    assert.equal((await good(scotty, "echo_delivery_status", { message_id: sent.message_id })).receipt_id, ack.receipt_id);
+    assert.equal((await good(oldEcho, "echo_delivery_status", { message_id: scopedReply.message_id })).receipt_id,
+      scopedAck.receipt_id);
+    assert.deepEqual(await good(scotty, "echo_claim_inbox_standing"), { empty: true });
+
+    const claims = verify_jwt(scotty, { _secret: jwtSecret, _issuer: echo._issuer_url });
+    const mixedAccount = sign_jwt({ ...claims, _account_id: echo._account_id },
+      { _secret: jwtSecret, _issuer: echo._issuer_url, _expires_in: "5m" });
+    assert.equal((await call(mixedAccount, "xnet_profile")).status, 401);
+
+    const refreshed = await fetch(router.viewerOrigin + "/xnet/oauth/token", {
+      method: "POST", headers: proxy, body: new URLSearchParams({ grant_type: "refresh_token",
+        refresh_token: independent.refresh_token, client_id: client, resource: echo._resource_url }),
+    });
+    assert.equal(refreshed.status, 200);
+    const rotation = await refreshed.json();
+    assert.equal((await good(rotation.access_token, "xnet_profile")).id, scottyProfile._profile_id);
+    const revoked = await fetch(router.viewerOrigin + "/xnet/oauth/revoke", {
+      method: "POST", headers: proxy, body: new URLSearchParams({ token: rotation.refresh_token,
+        token_type_hint: "refresh_token", client_id: client, resource: echo._resource_url }),
+    });
+    assert.equal(revoked.status, 200);
+    assert.equal((await call(rotation.access_token, "xnet_profile")).status, 401);
+    assert.equal((await call(rotation.access_token, "echo_send_standing", sendArgs)).status, 401);
+    assert.equal((await good(oldEcho, "xnet_profile")).id, echoProfile._profile_id);
+  } finally {
+    await router?.stop();
+    await rm(folder, { recursive: true, force: true });
   }
 });

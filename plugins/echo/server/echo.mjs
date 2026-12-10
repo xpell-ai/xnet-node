@@ -14,9 +14,10 @@ import { z } from "zod";
 
 import { openEchoActions } from "./actions.mjs";
 import { createEchoRegistry } from "./exposure.mjs";
-import { permitsStandingGrant, sameEchoGrant } from "./standing-grant.mjs";
+import { matchesStandingEnvelope, permitsStandingGrant, sameEchoGrant } from "./standing-grant.mjs";
 import {
-  chatGPTClient, createEchoAuth, echoGrant, echoIdentity, echoOAuthNamespace, readEchoAccess, withEchoWriteGrant,
+  chatGPTClient, createEchoAuth, echoGrant, echoIdentity, echoOAuthNamespace, matchesEchoAccess, readEchoAccess,
+  withEchoGrant, withEchoWriteGrant,
 } from "./oauth.mjs";
 
 const path = "/xnet-mcp";
@@ -33,6 +34,21 @@ const profileSchema = z.strictObject({
   _login_email: z.email().max(254),
   _login_password_hash: z.string().regex(/^scrypt\.v1\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}$/),
 });
+const multiProfileSchema = z.strictObject({
+  _profiles: z.array(profileSchema.extend({
+    _profile_id: z.uuid(),
+    _display_name: actorId,
+    _standing_grant_file: z.string().min(1).optional(),
+    _standing_peer: z.strictObject({
+      _name: z.string().min(1).max(64),
+      _receive_message_type: z.string().min(1).max(128),
+    }).optional(),
+    _peers: z.array(z.strictObject({
+      _name: z.string().min(1).max(64),
+      _message_type: z.string().min(1).max(128),
+    })).min(1),
+  })).min(2),
+});
 
 class EchoModule extends XModule {
   #allowedCommands = new WeakMap();
@@ -42,11 +58,15 @@ class EchoModule extends XModule {
   #claim;
   #closed = false;
 
-  constructor(profile, route) {
-    super({ _name: "xnet-echo" });
+  constructor(profile, route, standingRoute, permitsStanding, withStandingClaim) {
+    super({ _name: profile._profile_id ? `xnet-echo-${profile._profile_id}` : "xnet-echo" });
     this.profile = profile;
     this.route = route;
-    this.recipient = route.recipient;
+    this.standingRoute = standingRoute;
+    this.permitsStanding = permitsStanding;
+    this.withStandingClaim = withStandingClaim;
+    this.recipients = route.destinations.map(({ recipient }) => recipient);
+    this.identity = profile._profile_id ? { id: profile._profile_id, name: profile._display_name } : undefined;
   }
 
   permits(actor, effect) {
@@ -95,7 +115,12 @@ class EchoModule extends XModule {
 
   _list_agents(command) {
     this.#read(command);
-    return { agents: [this.recipient] };
+    return { agents: this.recipients };
+  }
+
+  _profile(command) {
+    this.#read(command);
+    return this.identity;
   }
 
   currentClaim() {
@@ -111,7 +136,8 @@ class EchoModule extends XModule {
     if (!claim) return { messages: [] };
     const envelope = claim.dispatch._envelope;
     const source = envelope._source._address?._endpoint_id;
-    const sender = source === this.route.destination._endpoint_id ? this.recipient : source ?? "provider account";
+    const peer = this.route.destinations.find(({ destination }) => destination._endpoint_id === source);
+    const sender = peer?.recipient ?? source ?? "provider account";
     const text = envelope._payload._data?.text;
     return { messages: [{
       message_id: claim.message_id, sender, ...(typeof text === "string" && { text }),
@@ -137,7 +163,7 @@ class EchoModule extends XModule {
   }
 
   async executeApproved(action, grant) {
-    const command = { _module: "xnet-echo", _op: action.operation, _params: {} };
+    const command = { _module: this._name, _op: action.operation, _params: {} };
     this.#allowedCommands.set(command, { ...action, grant });
     try {
       return await _x.execute(command);
@@ -146,16 +172,34 @@ class EchoModule extends XModule {
     }
   }
 
+  #authorizeDispatch(action) {
+    if (action.grant.standing && this.standingRoute && !this.permitsStanding(action.grant, action.operation)) {
+      throw new Error("An active standing messaging grant is required for dispatch");
+    }
+  }
+
   async _send(command) {
     const action = this.#confirmed(command);
+    const recipient = this.route.destinations.find((entry) => entry.recipient === action.terms.recipient);
+    if (!recipient || (action.terms._route
+      ? action.terms._route !== JSON.stringify(recipient)
+      : recipient !== this.route.destinations[0])) {
+      throw new Error("The approved peer route is no longer available");
+    }
+    const { destination, messageType } = recipient;
+    const session = await this.#connect();
+    this.#authorizeDispatch(action);
+    if (action.grant.standing && recipient.recipient !== (this.standingRoute ?? this.route).recipient) {
+      throw new Error("The approved standing peer changed");
+    }
     const accepted = await this.#call("submit", {
-      message_type: messageType, destination: this.route.destination,
+      message_type: messageType, destination,
       idempotency_key: action.grant.standing ? `echo-standing:${action.terms.message_key}` : action.action_id,
       payload: {
         _mode: "inline", _content_type: "application/json", _schema_id: messageType,
         _data: { text: action.terms.text },
       },
-    });
+    }, session);
     assertXNetAcceptance(accepted);
     return { message_id: accepted._message_id };
   }
@@ -163,9 +207,12 @@ class EchoModule extends XModule {
   async _claim_inbox(command) {
     const action = this.#confirmed(command);
     const session = await this.#connect();
+    this.#authorizeDispatch(action);
+    const scoped = action.grant.standing && this.standingRoute;
     const prior = this.currentClaim();
     if (prior) {
-      if (action.grant.standing && !sameEchoGrant(prior.grant, action.grant)) {
+      if (action.grant.standing && (!sameEchoGrant(prior.grant, action.grant)
+        || (scoped && (!prior.grant.standing || !matchesStandingEnvelope(prior.dispatch._envelope, scoped))))) {
         throw new Error("Current Echo claim belongs to another grant");
       }
       return { message_id: prior.message_id };
@@ -177,12 +224,21 @@ class EchoModule extends XModule {
         registration_id: registration._id, owner_epoch: registration._owner_epoch,
       }, session)
       : await this.#call("register-endpoint", { address: this.route.address }, session);
-    const dispatched = await this.#call("receive-next", {
-      registration_id: this.#registration._id, request_key: action.action_id,
-    }, session);
+    this.#authorizeDispatch(action);
+    const registrationId = this.#registration._id;
+    const receive = (key) => this.#call("receive-next", { registration_id: registrationId, request_key: key }, session);
+    const dispatched = scoped
+      ? await this.withStandingClaim({
+        actionId: action.action_id, principalId: this.profile._principal_id, registrationId,
+        tenantId: scoped.address._tenant_id,
+        authorize: (now) => this.permitsStanding(action.grant, "claim-inbox", now),
+      }, receive)
+      : await receive(action.action_id);
     if (dispatched._empty === true) return { empty: true };
     assertXNetDispatch(dispatched);
-    const messageId = dispatched._envelope._message_id;
+    const envelope = dispatched._envelope;
+    if (scoped && !matchesStandingEnvelope(envelope, scoped)) throw new Error("Inbound message is outside the standing grant");
+    const messageId = envelope._message_id;
     // Use the same target receipt for the same Echo delivery across claims and restarts.
     const digest = createHash("sha256").update(JSON.stringify([
       this.route.address._tenant_id, this.route.address._endpoint_id, messageId,
@@ -201,6 +257,7 @@ class EchoModule extends XModule {
       throw new Error("Echo claim changed or expired");
     }
     const dispatch = claim.dispatch;
+    this.#authorizeDispatch(action);
     const status = await this.#call("ack-processed", {
       delivery_id: dispatch._delivery_id, message_id, attempt_id,
       registration_id: dispatch._registration_id, owner_epoch: dispatch._owner_epoch,
@@ -221,31 +278,7 @@ class EchoModule extends XModule {
   }
 }
 
-export async function createEcho({ configPath, router, workFolder }) {
-  if (!router) throw new Error("XNET_ECHO_CONFIG requires XNET_ROUTER_CONFIG");
-  const operatorToken = process.env.XNET_ECHO_OPERATOR_TOKEN;
-  const standingPath = process.env.XNET_ECHO_STANDING_GRANT_FILE;
-  if (!operatorToken || operatorToken.length < 32 || (process.env.XAUTH_JWT_SECRET?.length ?? 0) < 32
-    || operatorToken === process.env.XAUTH_JWT_SECRET) {
-    throw new Error("Echo requires independent XNET_ECHO_OPERATOR_TOKEN and XAUTH_JWT_SECRET values of at least 32 characters");
-  }
-  const parsed = profileSchema.safeParse(JSON.parse(await readFile(configPath, "utf8")));
-  if (!parsed.success) throw new Error("Invalid Echo profile");
-  const profile = parsed.data;
-  profile._login_email = profile._login_email.toLowerCase();
-  const issuer = new URL(profile._issuer_url);
-  const client = new URL(profile._client_id);
-  const local = (url) => url.protocol === "http:" && ["localhost", "127.0.0.1"].includes(url.hostname);
-  const localIssuer = local(issuer);
-  if ((!localIssuer && issuer.protocol !== "https:")
-    || profile._issuer_url !== issuer.origin + echoOAuthNamespace._issuer_path
-    || profile._resource_url !== issuer.origin + path
-    || (profile._client_id !== chatGPTClient && !(localIssuer && local(client)))
-    || client.username || client.password || client.search || client.hash
-    || profile._router_token === operatorToken || profile._router_token === process.env.XAUTH_JWT_SECRET) {
-    throw new Error("Invalid Echo resource, metadata client or credential binding");
-  }
-  const route = router.echoBinding(profile._principal_id, profile._router_token, messageType);
+async function openIdentity(profile, route, settings, workFolder, standingPath, standingRoute, router) {
   const ledgerPath = join(workFolder, "xnet-echo-actions.sqlite");
   const ledgerFile = await open(ledgerPath, "a", 0o600);
   await ledgerFile.close();
@@ -254,36 +287,29 @@ export async function createEcho({ configPath, router, workFolder }) {
     profile._user_id, profile._account_id, profile._client_id, profile._resource_url,
     profile._principal_id, route.address, route.recipient, route.destination, messageType,
   ]));
-  const module = new EchoModule(profile, route);
-  const auth = createEchoAuth(profile);
+  const module = new EchoModule(profile, route, standingRoute, permitsStanding, router.withStandingClaim);
   const requestGrant = new AsyncLocalStorage();
-  const settings = {
-    transport: "streamable-http", path, require_auth: true, allow_unauthenticated_localhost: false,
-    resource_url: profile._resource_url, issuer_url: profile._issuer_url,
-    authorization_server_url: profile._issuer_url, scopes_supported: ["xpell:read", "xpell:write"],
-  };
-  const origins = new Set([issuer.origin, client.origin]);
-  const operatorDigest = createHash("sha256").update(operatorToken).digest();
-  const owner = (req, res, next) => {
-    res.setHeader("Cache-Control", "no-store");
-    const host = req.hostname;
-    const token = readBearerToken(req) ?? "";
-    if ((host !== "127.0.0.1" && host !== "localhost")
-      || !timingSafeEqual(createHash("sha256").update(token).digest(), operatorDigest)) {
-      res.sendStatus(403);
-      return;
-    }
-    next();
-  };
-
   let handler;
-  let authLoading;
   let deciding;
+  const scopedPrincipal = standingRoute ? profile._principal_id : undefined;
+
+  function permitsStanding(grant, operation, now = Date.now()) {
+    if (!permitsStandingGrant(standingPath, grant, standingRoute ?? route, operation, scopedPrincipal)) return false;
+    if (!standingRoute || operation === "send") return true;
+    if (!router.hasStandingInbound(standingRoute)) return false;
+    const current = module.currentClaim();
+    if (current || operation === "ack-processed") {
+      return Boolean(current?.grant.standing && sameEchoGrant(current.grant, grant)
+        && matchesStandingEnvelope(current.dispatch._envelope, standingRoute));
+    }
+    const next = router.nextStandingEnvelope(standingRoute, now);
+    return !next || matchesStandingEnvelope(next, standingRoute);
+  }
 
   async function prepare(op, args, standing) {
     const grant = requestGrant.getStore();
     const proposal = await withEchoWriteGrant(profile, grant, async () => {
-      if (standing && !await permitsStandingGrant(standingPath, grant, route, op)) return null;
+      if (standing && !permitsStanding(grant, op)) return null;
       const binding = standing ? { ...grant, standing: true } : grant;
       if (op === "ack-processed") {
         const claim = module.currentClaim();
@@ -293,6 +319,11 @@ export async function createEcho({ configPath, router, workFolder }) {
         return actions.prepare(op, {
           ...args, attempt_id: claim.dispatch._attempt_id, receipt_id: claim.receipt_id,
         }, binding, claim.dispatch._claim_expires_at);
+      }
+      if (op === "send") {
+        const peer = route.destinations.find(({ recipient }) => recipient === args.recipient);
+        if (!peer || (standing && peer.recipient !== (standingRoute ?? route).recipient)) return null;
+        return actions.prepare(op, { ...args, _route: JSON.stringify(peer) }, binding);
       }
       return actions.prepare(op, args, binding);
     });
@@ -308,7 +339,7 @@ export async function createEcho({ configPath, router, workFolder }) {
       || (bound.standing === true) !== standing
       || (expectedApproval !== undefined && expectedApproval !== action.approval)) return null;
     deciding = withEchoWriteGrant(profile, grant, async () => {
-      if (standing && !await permitsStandingGrant(standingPath, grant, route, action.operation)) return null;
+      if (standing && !permitsStanding(grant, action.operation)) return null;
       if (decision === "cancel") return actions.cancel(id, action.approval);
       return actions.confirm(id, action.approval, (approved) => module.executeApproved(approved, bound));
     });
@@ -319,16 +350,154 @@ export async function createEcho({ configPath, router, workFolder }) {
     }
   }
 
+
+  return {
+    module,
+    actions,
+    decide,
+    handle(req, res, access) {
+      if (!handler) return res.sendStatus(503);
+      return requestGrant.run(echoGrant(access, profile), () => handler(req, res, req.body));
+    },
+    async start(routerUrl) {
+      module.url = routerUrl;
+      const registry = await createEchoRegistry(module, {
+        prepare,
+        decide: (id, decision) => decide(id, decision, requestGrant.getStore()),
+        ...(standingPath && {
+          standing: {
+            recipient: (standingRoute ?? route).recipient,
+            permits: (op) => permitsStanding(requestGrant.getStore(), op),
+            confirm: (id) => decide(id, "confirm", requestGrant.getStore(), { standing: true }),
+          },
+        }),
+      });
+      handler = createXpellMCPRequestHandler({ _registry: registry, _settings: { ...settings, enabled: true } });
+    },
+    async stop() {
+      handler = undefined;
+      await deciding;
+      await module.close();
+      actions.close();
+    },
+  };
+}
+
+export async function createEcho({ configPath, router, workFolder }) {
+  if (!router) throw new Error("XNET_ECHO_CONFIG requires XNET_ROUTER_CONFIG");
+  const operatorToken = process.env.XNET_ECHO_OPERATOR_TOKEN;
+  if (!operatorToken || operatorToken.length < 32 || (process.env.XAUTH_JWT_SECRET?.length ?? 0) < 32
+    || operatorToken === process.env.XAUTH_JWT_SECRET) {
+    throw new Error("Echo requires independent XNET_ECHO_OPERATOR_TOKEN and XAUTH_JWT_SECRET values of at least 32 characters");
+  }
+
+  const config = JSON.parse(await readFile(configPath, "utf8"));
+  const parsed = z.union([profileSchema, multiProfileSchema]).safeParse(config);
+  if (!parsed.success) throw new Error("Invalid messaging identity configuration");
+  const multiple = "_profiles" in parsed.data;
+  const profiles = multiple ? parsed.data._profiles : [parsed.data];
+  const first = profiles[0];
+  const issuer = new URL(first._issuer_url);
+  const client = new URL(first._client_id);
+  const local = (url) => url.protocol === "http:" && ["localhost", "127.0.0.1"].includes(url.hostname);
+  const localIssuer = local(issuer);
+  if ((!localIssuer && issuer.protocol !== "https:")
+    || first._issuer_url !== issuer.origin + echoOAuthNamespace._issuer_path
+    || first._resource_url !== issuer.origin + path
+    || (first._client_id !== chatGPTClient && !(localIssuer && local(client)))
+    || client.username || client.password || client.search || client.hash) {
+    throw new Error("Invalid messaging resource or metadata client");
+  }
+
+  for (const profile of profiles) {
+    profile._login_email = profile._login_email.toLowerCase();
+    if (profile._issuer_url !== first._issuer_url || profile._resource_url !== first._resource_url
+      || profile._client_id !== first._client_id || profile._router_token === operatorToken
+      || profile._router_token === process.env.XAUTH_JWT_SECRET) {
+      throw new Error("Each identity must use the existing OAuth resource and a separate machine credential");
+    }
+  }
+  for (const field of ["_profile_id", "_login_email", "_user_id", "_account_id", "_principal_id", "_router_token"]) {
+    if (new Set(profiles.map((profile) => profile[field])).size !== profiles.length) {
+      throw new Error("Messaging identity configuration has a duplicate " + field);
+    }
+  }
+
+  const bindings = profiles.map((profile) => {
+    const requested = profile._peers ?? [{ _message_type: messageType }];
+    const binding = router.messagingBinding(profile._principal_id, profile._router_token, requested);
+    if (new Set(binding.destinations.map(({ recipient }) => recipient)).size !== requested.length) {
+      throw new Error("Each messaging identity needs distinct configured peers");
+    }
+    const configured = profile._standing_peer;
+    if (configured && !profile._standing_grant_file) throw new Error("A standing peer requires a private grant file");
+    let standingRoute;
+    if (profile._standing_grant_file) {
+      const peer = configured
+        ? binding.destinations.find(({ recipient }) => recipient === configured._name)
+        : binding.destinations.length === 1 ? binding.destinations[0] : undefined;
+      if (!peer) throw new Error("Standing messaging requires one explicit reviewed peer");
+      standingRoute = {
+        ...peer, address: binding.address, explicitPeer: Boolean(configured),
+        receiveMessageType: configured?._receive_message_type ?? peer.messageType,
+      };
+      if (configured && !router.hasStandingInbound(standingRoute)) {
+        throw new Error("Standing messaging requires its exact enabled inbound route");
+      }
+    }
+    return { ...binding, ...binding.destinations[0], standingRoute };
+  });
+  if (bindings[0].endpointName !== "echo") {
+    throw new Error("The existing Echo inbox must remain the primary operator profile");
+  }
+  const inboxes = bindings.map(({ address }) => address._tenant_id + "/" + address._endpoint_id);
+  if (new Set(inboxes).size !== bindings.length) {
+    throw new Error("Messaging identities cannot share an inbox");
+  }
+
+  const settings = {
+    transport: "streamable-http", path, require_auth: true, allow_unauthenticated_localhost: false,
+    resource_url: first._resource_url, issuer_url: first._issuer_url,
+    authorization_server_url: first._issuer_url, scopes_supported: ["xpell:read", "xpell:write"],
+  };
+  const origins = new Set([issuer.origin, client.origin]);
+  const operatorDigest = createHash("sha256").update(operatorToken).digest();
+  const identities = [];
+  try {
+    for (const [index, profile] of profiles.entries()) {
+      const standingPath = multiple ? profile._standing_grant_file : process.env.XNET_ECHO_STANDING_GRANT_FILE;
+      identities.push(await openIdentity(profile, bindings[index], settings, workFolder, standingPath,
+        bindings[index].standingRoute, router));
+    }
+  } catch (error) {
+    await Promise.all(identities.map((identity) => identity.stop()));
+    throw error;
+  }
+
+  const auth = createEchoAuth(profiles);
+  const operatorIdentity = identities[0];
+  const owner = (req, res, next) => {
+    res.setHeader("Cache-Control", "no-store");
+    const host = req.hostname;
+    const token = readBearerToken(req) ?? "";
+    if ((host !== "127.0.0.1" && host !== "localhost")
+      || !timingSafeEqual(createHash("sha256").update(token).digest(), operatorDigest)) {
+      res.sendStatus(403);
+      return;
+    }
+    next();
+  };
+  let authLoading;
+
   return {
     configureOAuth(web) {
       web.protectOAuthMCP(path, echoOAuthNamespace);
     },
-    module,
+    modules: identities.map(({ module }) => module),
     routes(app, web) {
       // XNode loads modules after route composition. Core preserves the first XAuth registration.
       authLoading = _x.loadModuleAsync(auth);
       void authLoading.catch(() => {});
-      // Point XNode's namespaced OAuth routes at this resource while keeping its generic MCP route disabled.
       const existing = Settings.get("mcp");
       if (existing.enabled || existing.path !== "/mcp") {
         throw new Error("Echo requires XNode's default, disabled /mcp route");
@@ -339,18 +508,32 @@ export async function createEcho({ configPath, router, workFolder }) {
         res.json(createXpellMCPProtectedResourceMetadata(settings));
       });
       app.all(path, web.wrapOAuthMCP(async (req, res) => {
-        if (!handler) return res.sendStatus(503);
         if (req.path !== path || resolveXpellMCPRequestOrigin(req) !== issuer.origin) return res.sendStatus(404);
         if (req.headers.origin !== undefined && !origins.has(req.headers.origin)) return res.sendStatus(403);
-        let access;
-        try {
-          access = readEchoAccess(readBearerToken(req) ?? "", profile);
-        } catch {
+        const unauthorized = () => {
           res.setHeader("WWW-Authenticate", createXpellMCPWWWAuthenticateChallenge(settings, req));
           return res.sendStatus(401);
+        };
+        let access;
+        try {
+          access = readEchoAccess(readBearerToken(req) ?? "", first);
+        } catch {
+          return unauthorized();
         }
-        return requestGrant.run(echoGrant(access, profile), () => handler(req, res, req.body));
+
+        if (!multiple) return operatorIdentity.handle(req, res, access);
+        const index = profiles.findIndex((profile) => matchesEchoAccess(access, profile));
+        if (index < 0) return unauthorized();
+        const profile = profiles[index];
+        const scope = typeof access.scope === "string" && access.scope.split(/\s+/).includes("xpell:read")
+          ? "xpell:read" : "xpell:write";
+        const grant = echoGrant(access, profile, scope);
+        // Release the grant transaction before MCP dispatch. Write Actions recheck under their own transaction.
+        const active = await withEchoGrant(profile, grant, scope, () => true);
+        if (!active) return unauthorized();
+        return identities[index].handle(req, res, access);
       }));
+      const { actions, decide } = operatorIdentity;
       app.get("/xnet-mcp-actions/:id", owner, (req, res) => {
         const action = actions.inspect(req.params.id);
         if (!action) return res.sendStatus(404);
@@ -374,24 +557,10 @@ export async function createEcho({ configPath, router, workFolder }) {
     async start(routerUrl) {
       await authLoading;
       if (_x.getModule("xauth") !== auth) throw new Error("Echo XAuth was not registered");
-      module.url = routerUrl;
-      const registry = await createEchoRegistry(module, {
-        prepare,
-        decide: (id, decision) => decide(id, decision, requestGrant.getStore()),
-        ...(standingPath && {
-          standing: {
-            permits: (op) => permitsStandingGrant(standingPath, requestGrant.getStore(), route, op),
-            confirm: (id) => decide(id, "confirm", requestGrant.getStore(), { standing: true }),
-          },
-        }),
-      });
-      handler = createXpellMCPRequestHandler({ _registry: registry, _settings: { ...settings, enabled: true } });
+      await Promise.all(identities.map((identity) => identity.start(routerUrl)));
     },
     async stop() {
-      handler = undefined;
-      await deciding;
-      await module.close();
-      actions.close();
+      await Promise.all(identities.map((identity) => identity.stop()));
     },
   };
 }

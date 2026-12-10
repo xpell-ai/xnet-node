@@ -27,20 +27,29 @@ const cardType = "text/html;profile=mcp-app";
 
 export async function createEchoRegistry(module, { prepare, decide, standing }) {
   const card = await readFile(new URL("./action-card.html", import.meta.url), "utf8");
+  const actorName = module.identity?.name ?? "Echo";
+  const recipients = module.recipients;
   const definitions = [
-    ["list-agents", "read", "List the agents Echo is configured to message.", empty,
-      z.strictObject({ agents: z.array(name).max(1) })],
-    ["read-inbox", "read", "Read Echo's approved inbox claim.", empty,
+    ["list-agents", "read", `List the agents ${actorName} is configured to message.`, empty,
+      z.strictObject({ agents: z.array(name).max(recipients.length) })],
+    ["read-inbox", "read", `Read ${actorName}'s approved inbox claim.`, empty,
       z.strictObject({ messages: z.array(message).max(1) })],
-    ["delivery-status", "read", "Check delivery and processing receipt for a message Echo sent or received.", messageRef,
+    ["delivery-status", "read", `Check delivery and processing receipt for a message ${actorName} sent or received.`, messageRef,
       z.strictObject({ message_id: id, delivery_state: name, receipt_id: id.optional() })],
-    ["send", "write", "Propose sending a message from Echo for owner review.",
-      z.strictObject({ recipient: z.literal(module.recipient), text: messageText }), pending],
-    ["claim-inbox", "write", "Propose claiming one message for Echo for owner review.", empty, pendingInbox],
-    ["ack-processed", "write", "Propose acknowledging processing of Echo's claimed message for owner review.", messageRef, pendingInbox],
+    ["send", "write", `Propose sending a message from ${actorName} for owner review.`,
+      z.strictObject({ recipient: recipients.length === 1 ? z.literal(recipients[0]) : z.enum(recipients), text: messageText }), pending],
+    ["claim-inbox", "write", `Propose claiming one message for ${actorName} for owner review.`, empty, pendingInbox],
+    ["ack-processed", "write", `Propose acknowledging processing of ${actorName}'s claimed message for owner review.`, messageRef, pendingInbox],
   ].map(([op, effect, description, input, output]) => ({
     op, effect, name: `echo_${op.replaceAll("-", "_")}`, description, input, output, standing: false,
   }));
+  if (module.identity) {
+    definitions.push({
+      op: "profile", effect: "read", name: "xnet_profile",
+      description: "Return the XNet profile for the authenticated connection.",
+      input: empty, output: z.strictObject({ id, name: z.string().min(1).max(128) }),
+    });
+  }
   if (standing) {
     for (const tool of definitions.filter(({ effect }) => effect === "write")) {
       definitions.push({
@@ -49,7 +58,7 @@ export async function createEchoRegistry(module, { prepare, decide, standing }) 
         name: `${tool.name}_standing`,
         description: `Run Echo ${tool.op} under an owner-configured standing messaging grant. Transport only.`
           + (tool.op === "send" ? " Reuse the same message_key UUID when retrying the same send." : ""),
-        input: tool.op === "send" ? tool.input.extend({ message_key: id }) : tool.input,
+        input: tool.op === "send" ? tool.input.extend({ recipient: z.literal(standing.recipient), message_key: id }) : tool.input,
       });
     }
   }
@@ -68,7 +77,11 @@ export async function createEchoRegistry(module, { prepare, decide, standing }) 
           description: tool.description, inputSchema: tool.input,
           outputSchema: tool.standing ? executed[tool.op] : tool.output,
           annotations: { readOnlyHint: read, destructiveHint: false, openWorldHint: false },
-          _meta: { securitySchemes: oauth(tool.effect), ...(review && { ui: { resourceUri: cardUri } }) },
+          _meta: {
+            securitySchemes: oauth(tool.effect),
+            ...(tool.op === "profile" && { "openai/profile": true }),
+            ...(review && { ui: { resourceUri: cardUri } }),
+          },
         }, async (args, ctx) => {
           try {
             const actor = { _auth: ctx.http?.authInfo?.extra };
@@ -123,10 +136,12 @@ export async function createEchoRegistry(module, { prepare, decide, standing }) 
     const write = tool.effect === "write";
     const largeSend = tool.op === "send";
     const largeRead = tool.op === "read-inbox";
-    const sendWrapper = { recipient: module.recipient, text: "",
+    const recipient = recipients.reduce((longest, current) =>
+      Buffer.byteLength(JSON.stringify(current)) > Buffer.byteLength(JSON.stringify(longest)) ? current : longest);
+    const sendWrapper = { recipient, text: "",
       ...(tool.standing && { message_key: "00000000-0000-4000-8000-000000000000" }) };
     registry.expose({
-      _name: tool.name, _module: "xnet-echo", _op: tool.op, _effect: tool.effect,
+      _name: tool.name, _module: module._name, _op: tool.op, _effect: tool.effect,
       _permission: write ? "runtime:write" : "runtime:read",
       _description: tool.description,
       _input_schema: tool.input, _output_schema: tool.output,

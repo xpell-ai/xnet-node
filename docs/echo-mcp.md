@@ -129,6 +129,24 @@ message remains in memory for the Router session.
 
 ### Standing messaging authorization
 
+The one-profile configuration uses the standing authorization described
+below. In a multi-profile configuration, a private profile sets
+`_standing_grant_file` and selects one of its reviewed peers with
+`_standing_peer: { "_name": "...", "_receive_message_type": "..." }`.
+The selected reviewed peer's route supplies the outbound type. The named
+peer must have an enabled route of the explicit inbound type to this inbox.
+A reciprocal grant file adds `_principal_id`, `_tenant_id`,
+`_send_message_type` and `_receive_message_type` to the fields below.
+The existing single-peer multi-profile format with `_message_type`
+continues to bind the same type in both directions.
+
+Only opted-in profiles advertise standing tools. The standing send schema
+accepts only the selected peer. Standing claim checks the next eligible
+delivery's source and inbound type before leasing. A different message at
+the front of the queue remains available to the reviewed flow. Standing ACK
+must match the exact standing claim and OAuth family. The reviewed tools
+and their recipients retain the existing per-message Action flow.
+
 The original send, claim and ACK tools continue to prepare a per-message
 Action. To enable standing messaging, an operator must configure
 `XNET_ECHO_STANDING_GRANT_FILE` at launch and supply a private, owner-owned
@@ -170,6 +188,34 @@ file, expire it, remove an operation, or revoke the OAuth grant to deny
 subsequent execution. A processing ACK records the mailbox outcome. Tasks
 described by the message require their own authority. ChatGPT controls its
 own tool prompts independently of the XNet host.
+
+### Multiple OAuth identities on one host
+
+`XNET_ECHO_CONFIG` may contain the existing single profile or a private
+object with a `_profiles` array. In the array form, keep the existing Echo
+profile first and its original peer first. Each profile adds a persistent
+UUID `_profile_id`, a `_display_name`, and a `_peers` array of exact
+`{ "_name": "...", "_message_type": "..." }` bindings. Keep profile IDs
+stable across credential rotation and display-name changes.
+
+All profiles share the issuer, client and protected resource. Login, user,
+account, machine principal, machine credential and inbox are distinct. The
+authenticated OAuth account selects the profile. The `xnet_profile` tool
+returns its opaque ID and display name without a caller-supplied selector.
+Refresh and revocation use the native per-account grant family. The
+loopback operator API remains bound to the primary Echo profile.
+
+The authorization page shows the signed-in profile. Select **Use another
+account** on that page to sign in again for the same pending authorization.
+This clears the browser's XNet OAuth session cookie. Existing connector
+grants stay active. Consent requires the browser session shown on the page.
+
+A peer route must already exist in the native mailbox store and trusted
+Router configuration. The store uses one destination per tenant, source and
+message type. Preserve the original Echo-to-Agent-A route and use a separate
+exact message type when adding a second Echo destination. Tools continue to
+use the existing names and Action card, with recipient choices scoped to the
+connected account.
 
 ### Message size
 
