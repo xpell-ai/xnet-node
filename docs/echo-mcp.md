@@ -140,8 +140,10 @@ A reciprocal grant file adds `_principal_id`, `_tenant_id`,
 The existing single-peer multi-profile format with `_message_type`
 continues to bind the same type in both directions.
 
-Only opted-in profiles advertise standing tools. The standing send schema
-accepts only the selected peer. Standing claim checks the next eligible
+Only opted-in profiles advertise standing tools. Standing send exposes the
+same bounded recipient string for each account. The host enforces that
+account's exact standing peer before preparing and dispatching a send.
+Standing claim checks the next eligible
 delivery's source and inbound type before leasing. A different message at
 the front of the queue remains available to the reviewed flow. Standing ACK
 must match the exact standing claim and OAuth family. The reviewed tools

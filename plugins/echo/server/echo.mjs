@@ -366,7 +366,6 @@ async function openIdentity(profile, route, settings, workFolder, standingPath, 
         decide: (id, decision) => decide(id, decision, requestGrant.getStore()),
         ...(standingPath && {
           standing: {
-            recipient: (standingRoute ?? route).recipient,
             permits: (op) => permitsStanding(requestGrant.getStore(), op),
             confirm: (id) => decide(id, "confirm", requestGrant.getStore(), { standing: true }),
           },

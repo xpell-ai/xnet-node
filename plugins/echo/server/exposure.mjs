@@ -58,7 +58,7 @@ export async function createEchoRegistry(module, { prepare, decide, standing }) 
         name: `${tool.name}_standing`,
         description: `Run Echo ${tool.op} under an owner-configured standing messaging grant. Transport only.`
           + (tool.op === "send" ? " Reuse the same message_key UUID when retrying the same send." : ""),
-        input: tool.op === "send" ? tool.input.extend({ recipient: z.literal(standing.recipient), message_key: id }) : tool.input,
+        input: tool.op === "send" ? tool.input.extend({ recipient: name, message_key: id }) : tool.input,
       });
     }
   }
